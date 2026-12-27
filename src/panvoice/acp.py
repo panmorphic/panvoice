@@ -187,13 +187,12 @@ def configured_project_roots() -> list[Path]:
 def resolve_project_cwd(cwd: str) -> Path:
     if not cwd or not cwd.strip():
         raise ValueError("cwd is required")
-    path = os.path.realpath(os.path.expanduser(cwd))
-    for root in map(str, configured_project_roots()):
-        if path == root or path.startswith(root.rstrip(os.sep) + os.sep):
-            if not os.path.isdir(path):
-                raise FileNotFoundError(f"project directory does not exist: {cwd}")
-            return Path(path)
-    raise PermissionError("cwd must resolve inside a configured project root")
+    candidate = Path(cwd).expanduser().resolve()
+    if not any(candidate.is_relative_to(root) for root in configured_project_roots()):
+        raise PermissionError("cwd must resolve inside a configured project root")
+    if not candidate.is_dir():
+        raise FileNotFoundError(f"project directory does not exist: {cwd}")
+    return candidate
 
 
 def _repo_mtime(repo: Path) -> float:
