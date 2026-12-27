@@ -68,7 +68,7 @@ def _host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
 
 aioice_ice.get_host_addresses = _host_addresses
 
-# aiortc holds three 20 ms packets of incoming audio back for reordering (rtcrtpreceiver.py:305), so the
+# aiortc holds three 20 ms packets of incoming audio back for reordering, so the
 # end of every utterance reaches VAD 60 ms late. The call only listens, so releasing each packet once its
 # successor is complete keeps reordering safety for one packet and gives back 40 ms per turn.
 _JitterBuffer = rtcrtpreceiver.JitterBuffer

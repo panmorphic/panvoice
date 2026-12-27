@@ -18,10 +18,11 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
-    "fastapi>=0.115",
+    "aiortc==1.18.*", # the call replaces parts inside aiortc and pipecat, so a new minor version is tried here first
+    "fastapi>=0.166",
     "moonshine-voice==0.1.6",
-    "pipecat-ai[openai,silero,webrtc]>=1.18,<2",
-    "ptts>=0.8.4",
+    "pipecat-ai[openai,silero,webrtc]==1.19.*",
+    "ptts>=0.10,<0.11",
     "pywebpush>=2",
     "uvicorn[standard]>=0.32",
 ]
