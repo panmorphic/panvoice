@@ -50,7 +50,7 @@ installed app.
 
 ## Call a PanCode session
 
-PanVoice needs PanCode 0.9.11 or newer. In the session's terminal:
+PanVoice needs PanCode 0.9.11 or newer, and is tested with 0.9.18. In the session's terminal:
 
 1. Type `/attach pair`. The session appears in the app's Inbox. Tap **Watch** to get its alerts.
 2. Type the `/attach handover <link-id>` line that the app shows. PanCode lets one side at a time give a session work,
