@@ -514,6 +514,21 @@ button {
   word-break: break-word;
 }
 
+/* The command or file a card is about, whole: a long one scrolls. */
+.approval-target {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 11em;
+  overflow: auto;
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .consequence-list {
   margin: 0;
   padding-left: 18px;

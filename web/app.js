@@ -513,7 +513,7 @@ function renderCall() {
       dom.heroCallTimer.hidden = false;
       dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
       const busy = { thinking: "is thinking", speaking: "is speaking" }[panos?.state];
-      dom.callSubtitle.textContent = c.reconnecting ? "Connection lost. Waiting for the network…" : c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
+      dom.callSubtitle.textContent = c.reconnecting ? "Connection lost. Calling again…" : c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
     }
   }
 
@@ -526,10 +526,14 @@ function renderCall() {
   dom.callThreadLink.hidden = !targetSession;
 }
 
+const tierPill = (voice, elsewhere) =>
+  `<span class="tier-pill ${voice ? "tier-pill-voice" : "tier-pill-tap"}">${elsewhere ? "In the terminal" : voice ? "Voice ok" : "Tap only"}</span>`;
+
 // The call screen's open card. Its taps go to the call itself, so a card that needs a tap is decided in the call.
 function callCardHtml(card) {
   const id = escapeHtml(card.id);
-  const pill = card.voice ? `<span class="tier-pill tier-pill-voice">Voice ok</span>` : `<span class="tier-pill tier-pill-tap">Tap only</span>`;
+  const pill = tierPill(card.voice, !card.tap);
+  const about = `${card.target ? `<pre class="approval-target">${escapeHtml(card.target)}</pre>` : ""}${card.by ? `<div class="approval-meta">Asked by ${escapeHtml(card.by)}</div>` : ""}`;
   const actions =
     card.kind === "approval"
       ? card.tap
@@ -539,12 +543,13 @@ function callCardHtml(card) {
   return `<article class="card approval-card">
     <div class="approval-top"><span class="tool-badge">${escapeHtml(card.title)}</span>${pill}</div>
     <p class="approval-reason">${escapeHtml(card.text)}</p>
+    ${about}
     ${actions ? `<div class="approval-actions">${actions}</div>` : ""}
   </article>`;
 }
 
 function questionCardHtml(qEvent) {
-  const busy = state.replying.has(qEvent.request_id);
+  const busy = qEvent.terminal_only || state.replying.has(qEvent.request_id);
   const dis = busy ? "disabled" : "";
   const id = escapeHtml(qEvent.request_id);
   const questions = Array.isArray(qEvent.questions) ? qEvent.questions : [];
@@ -568,7 +573,7 @@ function questionCardHtml(qEvent) {
           </form>`
         : "";
     return `<article class="card approval-card" data-question-id="${id}">
-      <div class="approval-top"><span class="tool-badge">Question</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+      <div class="approval-top"><span class="tool-badge">Question</span>${tierPill(!qEvent.terminal_only, qEvent.terminal_only)}</div>
       <p class="approval-reason">${escapeHtml(q.question || "Question")}</p>
       ${optButtons}${metaHtml}${freeForm}
     </article>`;
@@ -589,13 +594,13 @@ function questionCardHtml(qEvent) {
     .join("");
 
   return `<article class="card approval-card" data-question-id="${id}">
-    <div class="approval-top"><span class="tool-badge">Questions (${questions.length})</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+    <div class="approval-top"><span class="tool-badge">Questions (${questions.length})</span>${tierPill(!qEvent.terminal_only, qEvent.terminal_only)}</div>
     <form class="stack" data-question-form="${id}">${fields}${metaHtml}<div class="approval-actions"><button type="submit" class="btn-approve" ${dis}>Send all answers</button></div></form>
   </article>`;
 }
 
 function approvalCardHtml(a) {
-  const dis = state.deciding.has(a.request_id) ? "disabled" : "";
+  const dis = a.terminal_only || state.deciding.has(a.request_id) ? "disabled" : "";
   const id = escapeHtml(a.request_id);
   const consequences = a.consequence?.length
     ? `<ul class="consequence-list">${a.consequence.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>`
@@ -604,12 +609,14 @@ function approvalCardHtml(a) {
     <article class="card approval-card" data-request-id="${id}">
       <div class="approval-top">
         <span class="tool-badge">${escapeHtml(a.tool)}</span>
-        <span class="tier-pill ${a.voice_approvable ? "tier-pill-voice" : "tier-pill-tap"}">${a.voice_approvable ? "Voice ok" : "Tap only"}</span>
+        ${tierPill(a.voice_approvable, a.terminal_only)}
       </div>
       <p class="approval-reason">${escapeHtml(a.reason || "Action requires approval.")}</p>
+      ${a.target ? `<pre class="approval-target">${escapeHtml(a.target)}</pre>` : ""}
       ${consequences}
       <div class="approval-meta">
         <span>${escapeHtml(sessionLabel(a.session))}</span>
+        ${a.asked_by ? `<span>· ${escapeHtml(a.asked_by)}</span>` : ""}
         ${a.action_class ? `<span>· ${escapeHtml(a.action_class)}</span>` : ""}
       </div>
       <div class="approval-actions">
@@ -1236,6 +1243,7 @@ function startLive({ refresh = true } = {}) {
   const wasLive = closeEvents !== null;
   ensureStartSession();
   if (!closeEvents) {
+    let dropped = false;
     closeEvents = connectEvents({
       onEvent: handleEvent,
       onStatus(status) {
@@ -1247,7 +1255,9 @@ function startLive({ refresh = true } = {}) {
           state.replying.clear();
           renderApprovalBadges();
           renderActiveView({ includeCall: true });
-        }
+          if (dropped) refreshSessions();
+          dropped = false;
+        } else if (status === "error") dropped = true;
         renderSseStatus();
       },
     });

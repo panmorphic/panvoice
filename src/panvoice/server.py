@@ -89,6 +89,7 @@ def _normalize_host(host: str | None) -> str | None:
 def _is_loopback(host: str | None) -> bool:
     if not host:
         return False
+    host = host.strip("[]")
     if host == "localhost":
         return True
     try:
@@ -110,16 +111,29 @@ def _default_web_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "web"
 
 
+# Tailscale vouches for every request from the operator's devices, whatever page sent it. So no other site may show the
+# app in a frame, where a tap meant for that site would land on Approve, and nothing but the app's own files runs in it.
+_CSP = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
 class _WebFiles(StaticFiles):
     async def get_response(self, path: str, scope: dict[str, Any]) -> Response:
         response = await super().get_response(path, scope)
         # Revalidate the shell and its modules together, even outside the service worker.
         response.headers["Cache-Control"] = "no-cache"
+        response.headers["Content-Security-Policy"] = _CSP
         return response
 
 
 class IdentityMiddleware:
     """Authorize allowlisted Tailscale logins, or headerless loopback when PANVOICE_DEV=1.
+
+    Tailscale Serve sets the login and keeps the Host the browser asked for. The daemon listens on loopback, where a web
+    page that points its own name at 127.0.0.1 could send any login it likes, but never a *.ts.net or loopback Host.
+    A browser also says when another site makes a request, and no other site may use the API.
 
     One narrow exception: a headerless loopback POST to a speak endpoint carrying the daemon's
     bearer token, which `panvoice mcp` reads from the 0600 file this writes at start.
@@ -151,6 +165,11 @@ class IdentityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        host = re.sub(r":\d+$", "", headers.get(b"host", "")).lower()
+        if scope["path"].startswith("/api/") and headers.get(b"sec-fetch-site") in ("cross-site", "same-site"):
+            await JSONResponse({"detail": "another site may not use PanVoice"}, status_code=403)(scope, receive, send)
+            return
+
         allowed = set(_parse_csv_env("PANVOICE_ALLOW"))
         dev = _dev_loopback_enabled()
         if not allowed and not dev:
@@ -158,9 +177,9 @@ class IdentityMiddleware:
             return
 
         if login is not None:
-            authorized = bool(login) and login in allowed
+            authorized = login in allowed and host.endswith(".ts.net")
         else:
-            authorized = dev and loopback
+            authorized = dev and loopback and _is_loopback(host)
 
         if not authorized:
             await JSONResponse({"detail": "forbidden"}, status_code=403)(scope, receive, send)
@@ -878,7 +897,7 @@ def create_app() -> FastAPI:
                     except TimeoutError:
                         if await request.is_disconnected():
                             break
-                        yield ": ping\n\n"
+                        yield "data: {}\n\n"  # the app takes a silent stream for a dead one
                         continue
                     if payload is None:
                         break

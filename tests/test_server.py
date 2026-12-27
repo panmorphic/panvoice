@@ -43,13 +43,20 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
         await asyncio.sleep(0.02)
 
     try:
-        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0) as client:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0, headers={"Host": "box.tail1.ts.net"}) as client:
             assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "mallory@example.com"})).status_code == 403
             assert (await client.get("/api/push/key")).status_code == 403
             allowed = await client.get("/api/push/key", headers={"Tailscale-User-Login": "alice@example.com"})
             assert allowed.status_code == 200 and allowed.json()["publicKey"]
 
-            client.headers["Tailscale-User-Login"] = "alice@example.com"
+            # The daemon trusts the login only with the name Tailscale serves, and the API only from its own pages.
+            alice = {"Tailscale-User-Login": "alice@example.com"}
+            for spoofed in ({"Host": "evil.example"}, {"Host": f"127.0.0.1:{port}"}, {"Host": "evil.ts.net.example"}, {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+                assert (await client.get("/api/push/key", headers={**alice, **spoofed})).status_code == 403
+            home = await client.get("/", headers={**alice, "Sec-Fetch-Site": "cross-site"})
+            assert home.status_code == 200 and "frame-ancestors 'none'" in home.headers["content-security-policy"]
+
+            client.headers.update(alice)
             assert (await client.post("/api/offer", json={"sdp": "v=0", "type": "offer"})).status_code == 422
             sub = await client.post("/api/push/subscribe", json={"subscription": {"endpoint": "https://push.example/sub1", "keys": {"p256dh": "k", "auth": "a"}}})
             assert sub.status_code == 200 and sub.json() == {"ok": True}
@@ -106,7 +113,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
     async with app2.router.lifespan_context(app2):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app2, client=("127.0.0.1", 50000)),
-            base_url="http://127.0.0.1",
+            base_url="http://box.tail1.ts.net",
             headers={"Tailscale-User-Login": "alice@example.com"},
         ) as client:
             await asyncio.sleep(0.35)
@@ -151,7 +158,7 @@ async def test_identity_rules_and_dev_bypass(monkeypatch, tmp_path, caplog):
 
             monkeypatch.delenv("PANVOICE_DEV", raising=False)
             monkeypatch.setenv("PANVOICE_ALLOW", "alice@example.com")
-            async with httpx.AsyncClient(transport=loopback, base_url="http://127.0.0.1") as client:
+            async with httpx.AsyncClient(transport=loopback, base_url="http://box.tail1.ts.net") as client:
                 assert (await client.get("/api/push/key")).status_code == 403
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "alice@example.com"})).status_code == 200
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "bob@example.com"})).status_code == 403

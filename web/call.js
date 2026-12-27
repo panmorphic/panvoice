@@ -5,6 +5,12 @@ const ICE_BATCH_MS = 40;
 // Changing networks takes a phone off the tailnet for seconds, and the call picks up again by itself.
 // The daemon gives a silent phone about 30 seconds.
 const DISCONNECT_GRACE_MS = 25000;
+// After that the phone calls again by itself, with the microphone still open, for as long as this.
+const REDIAL_FOR_MS = 120000;
+const REDIAL_EVERY_MS = 2000;
+const DIAL_TIMEOUT_MS = 20000;
+const STEADY_MS = 10000; // a call that held this long was a good one; five that did not end the attempt
+const MAX_BAD_CALLS = 5;
 const METER_MS = 20;
 const REMOTE_SPEECH = 250 / 32768; // the int16 level the daemon and scripts/call.py count as speech
 const LOCAL_SPEECH = 0.02; // a phone mic hears its room above the reply threshold
@@ -39,6 +45,10 @@ export class CallController {
     this._statsTimer = null;
     this._pingTimer = null;
     this._disconnectTimer = null;
+    this._redialing = false;
+    this._badCalls = 0;
+    this._connectedAt = 0;
+    this._farewell = ""; // why the daemon ends this call; an end without a reason is a dropped connection
     this._iceTimer = null;
     this._pendingCandidates = [];
     this._pendingCloses = new Set();
@@ -73,7 +83,7 @@ export class CallController {
       notice: this._notice,
       noticeKind: this._noticeKind,
       iceState: this._iceState,
-      reconnecting: this._disconnectTimer !== null,
+      reconnecting: this._redialing || this._disconnectTimer !== null,
       panos: this._panos,
     };
   }
@@ -133,6 +143,8 @@ export class CallController {
     this._noticeKind = "info";
     this._iceState = "new";
     this._panos = null;
+    this._redialing = false;
+    this._badCalls = 0;
     this._emit();
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -174,32 +186,80 @@ export class CallController {
     }
 
     this._localStream = stream;
+    this._attachMeter("local", stream);
+    try {
+      await this._dial(token);
+    } catch (err) {
+      if (token === this._token) this.hangup({ notice: err?.message || "Failed to connect call.", noticeKind: "error" });
+    }
+  }
+
+  // The connection is gone but the call is not: call again until the network is back.
+  async _redial(token) {
+    if (this._redialing) return;
+    this._badCalls = Date.now() - this._connectedAt < STEADY_MS ? this._badCalls + 1 : 0;
+    this._redialing = true;
+    let problem = "Call disconnected.";
+    for (const until = Date.now() + REDIAL_FOR_MS; this._badCalls < MAX_BAD_CALLS && Date.now() < until; ) {
+      this._dropTransport();
+      this._panos = null;
+      this._emit();
+      try {
+        await this._dial(token, true);
+        this._redialing = false;
+        return this._emit();
+      } catch (err) {
+        if (token !== this._token) return;
+        problem = err?.message || problem;
+        if (err?.status === 403) break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, REDIAL_EVERY_MS));
+      if (token !== this._token) return;
+    }
+    this.hangup({ notice: `The call was lost. ${problem}`, noticeKind: "warn" });
+  }
+
+  // One attempt: resolves once the call is connected.
+  async _dial(token, resumed = false) {
     const pc = new RTCPeerConnection();
+    const current = () => token === this._token && pc === this._pc;
     this._pc = pc;
     this._pcId = null;
+    this._farewell = "";
     this._pendingCandidates = [];
+    let connected;
+    const connection = new Promise((resolve, reject) => { connected = { resolve, reject }; });
+    connection.catch(() => {}); // it can fail before anyone waits for it
 
     // Audio must be transceiver 0 (sendrecv) for pipecat SmallWebRTCConnection.
-    for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+    for (const track of this._localStream.getAudioTracks()) pc.addTrack(track, this._localStream);
 
     const dc = pc.createDataChannel("chat", { ordered: true });
     this._dc = dc;
-    dc.onopen = () => token === this._token && this._startPinging(token);
+    dc.onopen = () => current() && this._startPinging(token);
     dc.onmessage = (ev) => {
-      if (token !== this._token || typeof ev.data !== "string") return;
+      if (!current() || typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg?.type === "panos") {
           this._panos = msg;
           this._emit();
+        } else if (msg?.type === "ended") {
+          this._farewell = msg.notice;
         } else if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
-          this.hangup({ notice: `${this._panos?.name || "The agent"} ended the call.`, noticeKind: "info", notifyPeer: false });
+          lost();
         }
       } catch {}
     };
 
+    const lost = () => {
+      if (this._farewell) this.hangup({ notice: this._farewell, notifyPeer: false });
+      else if (this._state === "connected" && !this._redialing) this._redial(token);
+      else connected.reject(new Error("Call connection failed."));
+    };
+
     pc.ontrack = (event) => {
-      if (token !== this._token) return;
+      if (!current()) return;
       const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
       if (this._audioEl) {
         this._audioEl.srcObject = remoteStream;
@@ -210,7 +270,7 @@ export class CallController {
 
     let endOfCandidatesSent = false;
     pc.onicecandidate = (event) => {
-      if (token !== this._token) return;
+      if (!current()) return;
       if (event.candidate === null) {
         if (endOfCandidatesSent) return;
         endOfCandidatesSent = true;
@@ -228,13 +288,13 @@ export class CallController {
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (token !== this._token) return;
+      if (!current()) return;
       this._iceState = pc.iceConnectionState;
       this._emit();
     };
 
     pc.onconnectionstatechange = () => {
-      if (token !== this._token) return;
+      if (!current()) return;
       const cs = pc.connectionState;
       if (cs === "connected") {
         if (this._disconnectTimer !== null) {
@@ -242,58 +302,50 @@ export class CallController {
           this._disconnectTimer = null;
           this._emit();
         }
-        if (this._state !== "connected") {
-          this._state = "connected";
-          this._startedAt = Date.now();
-          this._emit();
-          // RTT is known once a few connectivity checks have run.
-          this._statsTimer = setTimeout(() => this._reportIce(token), 2000);
-        }
+        this._connectedAt = Date.now();
+        this._startedAt ??= this._connectedAt;
+        this._state = "connected";
+        connected.resolve();
+        this._emit();
+        // RTT is known once a few connectivity checks have run.
+        clearTimeout(this._statsTimer);
+        this._statsTimer = setTimeout(() => this._reportIce(token), 2000);
       } else if (cs === "disconnected") {
         clearTimeout(this._disconnectTimer);
         this._disconnectTimer = setTimeout(() => {
-          if (token === this._token && this._pc?.connectionState === "disconnected") {
-            this.hangup({ notice: "Call disconnected.", noticeKind: "warn" });
-          }
+          if (current() && pc.connectionState === "disconnected") lost();
         }, DISCONNECT_GRACE_MS);
         this._emit();
-      } else if (cs === "failed") {
-        this.hangup({ notice: "Call connection failed.", noticeKind: "error" });
-      } else if (cs === "closed" && this.isActive()) {
-        this.hangup({ notice: "Call closed.", noticeKind: "info" });
+      } else if (cs === "failed" || cs === "closed") {
+        lost();
       }
     };
 
-    this._attachMeter("local", stream);
+    await pc.setLocalDescription(await pc.createOffer());
+    if (!current()) return;
+    const answer = await postOffer({
+      sdp: pc.localDescription.sdp,
+      type: pc.localDescription.type,
+      session: this._target.session,
+      host: this._target.host,
+      resumed,
+    });
+    if (!current()) return deleteOffer(answer.pc_id);
 
-    try {
-      const offer = await pc.createOffer();
-      if (token !== this._token) return;
-      await pc.setLocalDescription(offer);
-      if (token !== this._token) return;
+    this._pcId = answer.pc_id;
+    await pc.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
+    if (!current()) return;
+    if (this._pendingCandidates.length > 0) this._flushIceCandidates(token);
+    const timer = setTimeout(() => connected.reject(new Error("The call did not connect.")), DIAL_TIMEOUT_MS);
+    await connection.finally(() => clearTimeout(timer));
+  }
 
-      const answer = await postOffer({
-        sdp: pc.localDescription.sdp,
-        type: pc.localDescription.type,
-        session: this._target.session,
-        host: this._target.host,
-      });
-      if (token !== this._token) {
-        if (answer?.pc_id) deleteOffer(answer.pc_id);
-        return;
-      }
-      if (!answer?.sdp || !answer?.type) throw new Error("Server returned an invalid WebRTC answer.");
-
-      this._pcId = answer.pc_id || null;
-      await pc.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
-      if (token === this._token && this._pcId && this._pendingCandidates.length > 0) {
-        this._flushIceCandidates(token);
-      }
-    } catch (err) {
-      if (token === this._token) {
-        this.hangup({ notice: err?.message || "Failed to connect call.", noticeKind: "error" });
-      }
-    }
+  _dropTransport() {
+    this._clearTimers();
+    const { _pc: pc, _dc: dc } = this;
+    this._pc = this._dc = this._pcId = null; // its handlers see they are no longer current
+    try { dc?.close(); } catch {}
+    try { pc?.close(); } catch {}
   }
 
   toggleMute() {
@@ -363,6 +415,7 @@ export class CallController {
     this._startedAt = null;
     this._iceState = "closed";
     this._panos = null;
+    this._redialing = false;
     this._notice = notice;
     this._noticeKind = noticeKind;
     this._onLevel?.(0);
