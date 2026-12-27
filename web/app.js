@@ -162,7 +162,10 @@ function applyAgentCatalog(data) {
   for (const item of entries) {
     if (!item?.id) continue;
     if (item.mode === "start") state.acpAgents.set(item.id, item.name || item.id);
-    else if ((item.mode === "host" || item.mode === "join") && item.call_name) state.attachCallName = item.call_name;
+    else if (item.call_name) {
+      state.attachCallName = item.call_name;
+      state.acpAgents.set(item.id, item.call_name); // one that PanVoice started can be ended from here
+    }
   }
   renderCall();
   renderActiveView();
@@ -1175,12 +1178,7 @@ function ensureStartSession() {
     },
     async onStart(target) {
       await refreshSessions();
-      if (target?.agent === "pancode") {
-        showToast(`Started PanCode session ${String(target.session_id || "").slice(0, 8)} — open in Live sessions`);
-        dom.sessionsList.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-        return;
-      }
-      if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
+      if (await handleWatch(target.session_id, null, { silent: true })) navigate("call", target.session_id);
     },
   });
 }

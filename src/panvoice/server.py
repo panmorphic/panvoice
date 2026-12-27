@@ -262,7 +262,7 @@ class WatchHub:
         self._approvals: dict[str, tuple[str | None, str]] = {}
         self._questions: dict[str, tuple[str | None, str]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
-        self._app_opened = asyncio.Event()
+        self._rewatch_now = asyncio.Event()
         self._projects: dict[tuple[str | None, str], str] = {}  # the folder name of each session seen
         self._watch_locks: defaultdict[tuple[str | None, str], asyncio.Lock] = defaultdict(asyncio.Lock)  # one per session: opening a line can take long
         self._rewatching: set[tuple[str | None, str]] = set()
@@ -374,6 +374,7 @@ class WatchHub:
         if self._resuming:
             self._resuming.clear()
             self._save_watched()
+        self._rewatch_now.set()
 
     def start_rewatcher(self) -> None:
         if self._rewatch_task is None and not self._closing:
@@ -383,9 +384,9 @@ class WatchHub:
         while not self._closing:
             await self.rewatch_once()
             # Asking PanCode costs about half a second of CPU, so ask rarely while no phone has the app open.
-            self._app_opened.clear()
+            self._rewatch_now.clear()
             with suppress(TimeoutError):
-                await asyncio.wait_for(self._app_opened.wait(), self._rewatch_interval * (1 if self._subscribers else 12))
+                await asyncio.wait_for(self._rewatch_now.wait(), self._rewatch_interval * (1 if self._subscribers else 12))
 
     async def list_sessions(self, hosts: list[str | None]) -> list[list[dict[str, Any]] | BaseException]:
         """The PanCode sessions of each host. Their project names are kept, so an alert can say which one asks."""
@@ -547,7 +548,7 @@ class WatchHub:
                     if index.get(rid) == entry.key:
                         index.pop(rid, None)
                 pending.clear()
-            if isinstance(entry.line, acp.AcpLine) and self._watched.pop(entry.key, None) is not None:
+            if isinstance(entry.line, acp.AcpLine | acp.HostedLine) and not acp.has_session(session) and self._watched.pop(entry.key, None) is not None:
                 self._close_reasons.pop(entry.key, None)
             await entry.close_once()
 
@@ -562,7 +563,7 @@ class WatchHub:
     def subscribe(self) -> asyncio.Queue[dict[str, Any] | None]:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
         self._subscribers.add(queue)
-        self._app_opened.set()
+        self._rewatch_now.set()
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
@@ -851,6 +852,7 @@ def create_app() -> FastAPI:
                 live.append(
                     {
                         **item,
+                        **({"surface": "pancode"} if ssh_host is None and acp.has_session(key[1]) else {}),
                         "ssh_host": ssh_host,
                         "watched": info is not None,
                         "callable": info["callable"] if info is not None else (bool(attach_ok) if isinstance(attach_ok, bool) else False),
@@ -861,6 +863,8 @@ def create_app() -> FastAPI:
                 )
         for item in acp.list_active_sessions():
             key = (None, item["session_id"])
+            if key in seen_keys:
+                continue
             seen_keys.add(key)
             info = watched_map.get(key)
             live.append(

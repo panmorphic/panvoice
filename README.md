@@ -56,7 +56,7 @@ PanVoice needs PanCode 0.9.11 or newer. In the session's terminal:
 2. Type the `/attach handover <link-id>` line that the app shows. PanCode lets one side at a time give a session work,
    stop it or answer its cards, and the terminal starts with that control. Until you hand it over, the phone can only ask.
 
-Do both before you leave the desk. PanVoice keeps control between calls, lends it to each call, and gives it back when you
+Do both before you leave the desk, and before a card is open: a command typed under a card becomes its note. PanVoice keeps control between calls, lends it to each call, and gives it back when you
 stop watching. After PanVoice itself restarts, nobody has control: type `/attach reclaim`, then the new handover line.
 `/attach off` closes every line.
 
@@ -66,8 +66,11 @@ On a call you talk with Panos, who can answer about the session while it works. 
 - **One question at a time.** While a card waits for your answer, nothing else is spoken. What Panos was already telling
   you comes first, the card after it, and the next card after your answer.
 - **A dropped connection comes back.** The phone calls again by itself for two minutes, says "I'm back." and still
-  speaks the answer of work that is running. Locking the phone or leaving the app ends the call.
+  speaks the answer of work that is running. The call goes on when you lock the
+  phone or switch apps; the microphone stays open until you hang up. An iPhone may silence it.
 - **One call per session.** A new call takes over from the old one.
+- **Start one from the phone.** Pick PanCode and a project in the Inbox and call at once, with nothing to hand over.
+  PanVoice runs that session, so to go on at your desk tap **End**, then `pancode --resume <id>` there.
 - For sessions on other machines, list their SSH hosts in `PANVOICE_HOSTS`.
 
 ## Call Claude Code, Codex, Copilot or Antigravity
@@ -177,7 +180,7 @@ uv run python scripts/latency.py --agent claude    # times a spoken turn; uses t
 ```
 
 The tests cannot hear a phone. Check by hand what they leave out: a call over mobile data, a notification on the lock
-screen with Silent mode on and off, and the microphone going off when you lock the phone during a call.
+screen with Silent mode on and off, and talking on with the phone locked.
 
 ## Limits
 

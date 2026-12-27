@@ -24,18 +24,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from panvoice import __version__
 from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec, missing_runtime, runtime_path
 from panvoice.commands import ordinary_path, routine
-from panvoice.pancode import (
-    SessionConflictError,
-    list_project_sessions as list_pancode_project_sessions,
-    resolve_pancode_bin,
-    start_session as start_pancode_session,
-)
+from panvoice.pancode import AttachLine, list_project_sessions as list_pancode_project_sessions, resolve_pancode_bin
 from panvoice.push import default_state_dir, write_private_file
 from panvoice.line import (
     SPEAK_TITLE,
@@ -97,7 +92,7 @@ _RPC_TIMEOUT_SECS = 30.0
 
 
 AdapterSpec = AgentSpec
-ADAPTERS: dict[str, AgentSpec] = ACP_AGENTS
+ADAPTERS: dict[str, AgentSpec] = AGENTS_BY_ID
 
 # Modes that require user approval rather than auto-approving tool calls.
 REQUIRED_MODES: dict[str, str] = {spec.id: spec.required_mode for spec in ACP_AGENTS.values() if spec.required_mode}
@@ -128,11 +123,9 @@ def _search_path() -> str:
 def resolve_adapter_command(agent: str) -> list[str]:
     spec = ADAPTERS.get(agent)
     if spec is None:
-        if (known := AGENTS_BY_ID.get(agent)) is not None:
-            if known.mode == "host":
-                raise LineError(f"{known.name} sessions use the {known.name} host CLI, not ACP")
-            raise LineError(f"{known.name} sessions are joined via attach, not started over ACP")
         raise LineError(f"unknown ACP adapter {agent!r}")
+    if agent == "pancode":
+        return [resolve_pancode_bin(), *spec.command[1:]]
     if override := os.environ.get(spec.env_override, "").strip():
         return [override, *spec.command[1:]]
     binary = shutil.which(spec.command[0], path=_search_path())
@@ -143,7 +136,7 @@ def resolve_adapter_command(agent: str) -> list[str]:
 
 def list_installed_adapters() -> list[dict[str, Any]]:
     installed: list[dict[str, Any]] = []
-    for spec in ADAPTERS.values():
+    for spec in ACP_AGENTS.values():
         with suppress(LineError):
             cmd = resolve_adapter_command(spec.id)
             installed.append(
@@ -321,6 +314,8 @@ def _kill_process_group(pid: int, sig: int) -> None:
 class _AcpSession:
     """One live ACP adapter subprocess and session state with multi-consumer fan-out."""
 
+    client_extensions: Mapping[str, Any] = {}
+
     def __init__(self, agent: str, cwd: str, command: Sequence[str]) -> None:
         self.agent = agent
         self.cwd = cwd
@@ -388,7 +383,7 @@ class _AcpSession:
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, **self.client_extensions},
                 "clientInfo": {"name": "panvoice", "version": __version__},
             },
         )
@@ -831,6 +826,48 @@ class _AcpSession:
             _kill_process_group(self._proc.pid, signal.SIGTERM)
 
 
+class _PanCodeHost(_AcpSession):
+    """A PanCode session that PanVoice started. ACP keeps it alive; calls, cards and questions use PanCode's attach line."""
+
+    client_extensions = {"_meta": {  # without these PanCode takes its host for one that can show no question
+        "pancode/interviews": {"version": 1, "request": "_pancode/interview/request"},
+        "pancode/workerPermissions": {"version": 1, "withdraw": "_pancode/permission/withdraw"},
+    }}
+
+    def _session_params(self, base: dict[str, Any]) -> dict[str, Any]:
+        return {**base, "mcpServers": []}
+
+    async def _dispatch(self, msg: Mapping[str, Any]) -> None:
+        if "method" not in msg:  # PanCode asks its host and the attach line alike, and the line answers
+            await super()._dispatch(msg)
+
+    async def give_control(self, link_id: str) -> bool:
+        """Let an attach line give the session work and answer its cards, when no other line has that control."""
+        session = {"sessionId": self._require_open()}
+        control = (await self._rpc("_pancode/control/state", session)).get("control") or {}
+        if not (grant := control.get("yourGrantId")):
+            return False
+        await self._rpc("_pancode/control/handover", {**session, "fromLinkId": control["you"]["linkId"], "targetLinkId": link_id, "grantId": grant})
+        return True
+
+
+class HostedLine(AttachLine):
+    """An attach to a PanCode session PanVoice started, so nobody has to hand control to the phone."""
+
+    def __init__(self, host: _PanCodeHost, **options: Any) -> None:
+        assert host.target is not None
+        super().__init__(Target(host.target.session_id), **options)
+        self._host = host
+
+    async def open(self) -> Manifest:
+        await super().open()
+        self._control_seen.clear()
+        with suppress(LineError, TimeoutError):
+            if await self._host.give_control(self.link_id):
+                await asyncio.wait_for(self._control_seen.wait(), 1.0)
+        return self.manifest
+
+
 class AcpLine:
     """Consumer handle implementing the Line protocol against a shared _AcpSession."""
 
@@ -987,7 +1024,8 @@ def _session_for(agent: str, cwd: str, command: Sequence[str] | None) -> _AcpSes
     path = Path(cwd).expanduser().resolve()
     if not path.is_dir():
         raise LineError(f"working directory does not exist: {cwd}")
-    return _AcpSession(agent, str(path), command if command is not None else resolve_adapter_command(agent))
+    host = _PanCodeHost if agent == "pancode" else _AcpSession
+    return host(agent, str(path), command if command is not None else resolve_adapter_command(agent))
 
 
 async def start_session(agent: str, cwd: str, resume: str | None = None, command: Sequence[str] | None = None) -> Target:
@@ -1005,10 +1043,12 @@ def has_session(session_id: str) -> bool:
     return _get_session(session_id) is not None
 
 
-def open_line(target: Target) -> AcpLine:
+def open_line(target: Target) -> AcpLine | HostedLine:
     session = _get_session(target.session_id)
     if session is None:
         raise LineError(f"no active ACP session {target.session_id!r}")
+    if isinstance(session, _PanCodeHost):
+        return HostedLine(session, role="pair", label="panvoice", pancode=resolve_pancode_bin())
     return AcpLine(session)
 
 
@@ -1067,7 +1107,6 @@ class StartSessionRequest(BaseModel):
     agent: str
     cwd: str
     resume: str | None = None
-    request_id: str | None = None
 
 
 def _resolve_cwd_http(cwd: str) -> str:
@@ -1115,28 +1154,10 @@ async def get_history(agent: str = Query(...), cwd: str = Query(...)) -> dict[st
 
 
 @router.post("/sessions")
-async def post_start_session(body: StartSessionRequest, request: Request) -> dict[str, Any]:
+async def post_start_session(body: StartSessionRequest) -> dict[str, Any]:
     resolved = _resolve_cwd_http(body.cwd)
-    request_id = (body.request_id or request.headers.get("idempotency-key") or "").strip() or None
     try:
-        if body.agent == "pancode":
-            started = await start_pancode_session(
-                resolved,
-                resume=body.resume,
-                request_id=request_id,
-                pancode=resolve_pancode_bin(),
-            )
-            return {
-                "session_id": started["id"],
-                "host": None,
-                "agent": "pancode",
-                "cwd": started.get("cwd", resolved),
-                "attach_available": bool(started.get("attachAvailable", False)),
-                "deduplicated": bool(started.get("deduplicated", False)),
-            }
         target = await start_session(body.agent, resolved, resume=body.resume)
-    except SessionConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:

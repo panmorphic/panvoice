@@ -53,12 +53,10 @@ export class CallController {
     this._pendingCloses = new Set();
     this._wakeLock = null;
 
+    // A call goes on while the phone is locked; the browser only drops the screen's wake lock.
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState !== "hidden") return;
-      if (this.isActive()) {
-        this.hangup({ notice: "Call ended because PanVoice moved to the background.", noticeKind: "warn", immediate: true });
-      }
-      this._flushPendingCloses();
+      if (document.visibilityState === "hidden") this._flushPendingCloses();
+      else if (this.isActive()) this._acquireWakeLock(this._token);
     });
     window.addEventListener("pagehide", () => {
       if (this.isActive()) {

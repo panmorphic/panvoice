@@ -59,7 +59,7 @@ _CONTROL_WAIT = 1.0  # seconds for a host whose manifest lists control.view to s
 _SURFACES = {"tui": "The terminal", "gui": "The PanCode app", "acp": "Another app", "headless": "The headless run"}
 
 # Seconds before a host that does not answer is given up on, ssh connection included. A side question runs a model.
-_CLI_TIMEOUT, _START_TIMEOUT, _HELLO_TIMEOUT, _REPLY_TIMEOUT, _ASK_TIMEOUT = 20.0, 90.0, 20.0, 30.0, 180.0
+_CLI_TIMEOUT, _HELLO_TIMEOUT, _REPLY_TIMEOUT, _ASK_TIMEOUT = 20.0, 20.0, 30.0, 180.0
 
 # The PanCode cards a spoken yes may answer, by tool and the class PanCode gives it. PanCode calls every shell command
 # its patterns do not lift "execute", and the wire carries only a clipped, redacted preview of it with no folder, so
@@ -69,10 +69,6 @@ VOICE_TOOLS = {"write": "write", "edit": "write", "dispatch": "dispatch"}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
 _SELF_BIN_PARTS = (".local", "state", "pancode", "self-bin")
-
-
-class SessionConflictError(LineError):
-    """Raised when a host session request conflicts with a live session owner."""
 
 
 def _is_pancode_self_bin(entry: str) -> bool:
@@ -113,18 +109,11 @@ def resolve_pancode_bin() -> str:
     return find_pancode_bin() or "pancode"
 
 
-def _cli_error_info(out: bytes, err: bytes, code: int | None) -> tuple[str | None, str]:
-    try:
-        parsed = json.loads(out)
-        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-            error = parsed["error"]
-            slug = error.get("code") if isinstance(error.get("code"), str) else None
-            msg = error.get("message") if isinstance(error.get("message"), str) else ""
-            if msg:
-                return slug, msg
-    except ValueError:
-        pass
-    return None, err.decode().strip() or f"pancode exited {code}"
+def _cli_error(out: bytes, err: bytes, code: int | None) -> str:
+    with suppress(ValueError, KeyError, TypeError):
+        if isinstance(message := json.loads(out)["error"]["message"], str) and message:
+            return message
+    return err.decode().strip() or f"pancode exited {code}"
 
 
 def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> list[str]:
@@ -192,10 +181,7 @@ async def _run_pancode_json(
     except FileNotFoundError as exc:
         raise LineError("PanCode CLI is not installed") from exc
     if code != 0:
-        slug, message = _cli_error_info(out, err, code)
-        if slug == "session_live":
-            raise SessionConflictError(message)
-        raise LineError(message)
+        raise LineError(_cli_error(out, err, code))
     try:
         data = json.loads(out)
     except ValueError as exc:
@@ -231,30 +217,6 @@ async def list_project_sessions(
             }
         )
     return {"sessions": sessions, "supported": True}
-
-
-async def start_session(
-    cwd: str,
-    resume: str | None = None,
-    request_id: str | None = None,
-    host: str | None = None,
-    pancode: str = "pancode",
-) -> dict[str, Any]:
-    """Start or resume a host-owned PanCode session through the narrow fixed CLI contract."""
-    args = ["session", "start", "--cwd", cwd]
-    if resume:
-        args.extend(["--resume", resume])
-    if request_id:
-        args.extend(["--request-id", request_id])
-    args.append("--json")
-    data = await _run_pancode_json(host, args, pancode, "session start", _START_TIMEOUT)
-    if data.get("ok") is not True or not isinstance(data.get("session"), dict):
-        raise LineError("PanCode did not return a verified live session")
-    session = data["session"]
-    session_id = session.get("id")
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise LineError("PanCode returned an empty session id")
-    return {**session, "deduplicated": bool(data.get("deduplicated", False))}
 
 
 def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:

@@ -155,3 +155,22 @@ def test_a_path_is_read_under_every_name_agents_give_it(key):
 def test_a_command_under_another_name_waits_for_a_tap():
     card = acp._build_approval(1, {"toolCall": {"toolCallId": "t", "kind": "execute", "title": "pytest -q", "rawInput": {"CommandLine": "pytest -q"}}}, set(), "/p")
     assert not voice_approvable(card) and card.reason == "pytest -q"
+
+
+@pytest.mark.asyncio
+async def test_a_pancode_session_started_here_hands_its_control_to_the_phone_and_leaves_cards_to_it():
+    host = acp._PanCodeHost("pancode", "/p", ["x"])
+    host.target, calls = acp.Target("s1"), []
+    control = {"you": {"linkId": "lnk-host"}, "yourGrantId": "g-1"}
+
+    async def rpc(method, params):
+        calls.append((method.rsplit("/", 1)[1], params))
+        return {"control": control}
+
+    host._rpc, events = rpc, host.subscribe()
+    assert await host.give_control("lnk-phone")
+    assert calls[-1] == ("handover", {"sessionId": "s1", "fromLinkId": "lnk-host", "targetLinkId": "lnk-phone", "grantId": "g-1"})
+    del control["yourGrantId"]  # another line of ours has it already
+    assert not await host.give_control("lnk-call") and calls[-1][0] == "state"
+    await host._dispatch({"id": 7, "method": "session/request_permission", "params": {"toolCall": {"toolCallId": "t"}, "options": OPTIONS}})
+    assert events.empty() and not host._pending_perms

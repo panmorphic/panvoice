@@ -21,7 +21,7 @@ class AgentSpec:
     id: str
     name: str
     call_name: str
-    mode: str  # "host" (PanCode host CLI + attach), "attach" (join only), or "acp" (daemon-managed subprocess)
+    mode: str  # "host" (PanCode: started here or joined by attach), "attach" (join only), or "acp" (daemon-managed subprocess)
     default_voice: str
     command: tuple[str, ...]
     env_override: str
@@ -39,10 +39,10 @@ AGENTS: tuple[AgentSpec, ...] = (
         call_name="Panos",
         mode="host",
         default_voice="Russell",
-        command=("pancode",),
+        command=("pancode", "acp", "--attach", "pair"),
         env_override="PANVOICE_PANCODE",
         install_hint="install PanCode and add it to PATH",
-        guidance="Start a new PanCode session in an allowed project, or watch a live session above after /attach pair.",
+        guidance="Start a session here and call it, or type /attach pair in a terminal to call one that is open there.",
     ),
     AgentSpec(
         id="claude",
