@@ -3,8 +3,10 @@
 A finished user turn is a clear yes or no to a voice-approvable approval this call read out in full, an option of an open
 question, or words for the agent: talk where the manifest lists it, streamed clause by clause into TTS,
 else say, a short ack ("On it.", "Let me check.") and the answer when it comes back. Line events speak cards, run outcomes and the
-answers this call is owed. The phone's call screen gets the call state, the open card and what to say over
-the data channel, and its Approve, Deny and option taps come back through tap().
+answers this call is owed. A card this call can answer has the floor: until it is answered, whatever else the line
+reports waits its turn, further cards included. The phone's call screen gets the call state, that card and what to say
+over the data channel, and its Approve, Deny and option taps come back through tap(). A caller who turns to something
+else gives the floor back; the card stays open and is read out again before a yes counts.
 """
 
 import asyncio
@@ -53,6 +55,7 @@ from panvoice.line import (
     RunEvent,
     Said,
     Talk,
+    spoken_agent,
     voice_approvable,
 )
 
@@ -95,9 +98,14 @@ _QUESTION_RE = re.compile(r"(what|what's|how|why|where|when|who|which|is|are|was
 _ACK_AFTER = 0.02  # seconds for an immediate or local-IPC reply to beat the cached ack without stalling slow models
 _TURN_FOLLOWS = 0.1  # seconds within which a finished turn's words follow the end of its speech
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
+_ELSEWHERE = "This call can't answer it, so it waits for an answer in the terminal."
+_TERMINAL = "That one can only be answered in the session's own terminal."
 _DEAF = "I can't hear you right now. Use the text thread, or call me again."
 _DONE = ("idle", "ended")
 _STILL_AFTER = 8.0  # seconds without an answer before the call says it is still there
+
+
+RESUMED = "I'm back."
 
 
 def greeting(name: str) -> str:
@@ -162,24 +170,35 @@ def format_verdict_speech(approval: Approval, allow: bool) -> str:
 
 
 def format_approval_speech(approval: Approval, can_decide: bool = True) -> str:
+    """The card for the ear; one this call cannot decide says who can."""
     # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
     reason = approval.reason.strip().rstrip(".")
     lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
     spoken = [s if s[-1] in ".?!" else f"{s}." for s in lines if s[:-1] != approval.tool and _speakable(s)]
     ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
     if not can_decide:
-        ask = "This call can't answer it, so it waits for an answer in the terminal."
-    return " ".join([f"Approval needed for {approval.tool}, {approval.action_class.replace('_', ' ')}.", *spoken, ask])
+        ask = _ELSEWHERE
+    need = f"{spoken_agent(approval.asked_by)} needs approval for" if approval.asked_by else "Approval needed for"
+    return " ".join([f"{need} {approval.tool}, {approval.action_class.replace('_', ' ')}.", *spoken, ask])
 
 
-def format_question_speech(questions: tuple[Question, ...]) -> str:
-    parts: list[str] = []
-    for q in questions:
-        if text := q.question.strip():
-            parts.append(text if text[-1] in ".?!" else f"{text}.")
-        if q.options:
-            parts.append(f"Options: {', '.join(opt.label for opt in q.options)}.")
-    return " ".join(parts) or "I have a question for you."
+def format_question_speech(question: Question, number: int = 1, count: int = 1, can_reply: bool = True) -> str:
+    asked = question.question.strip() or "I have a question for you."
+    parts = [f"Question {number} of {count}."] if count > 1 else []
+    parts.append(asked if asked[-1] in ".?!" else f"{asked}.")
+    if question.options:
+        parts.append(f"Options: {', '.join(opt.label for opt in question.options)}.")
+    return " ".join([*parts, *(() if can_reply else (_ELSEWHERE,))])
+
+
+@dataclass
+class _Waiting:
+    """Something to say once the caller is quiet and no card has the floor."""
+
+    text: str = ""
+    card_id: str = ""  # a card, whose words are chosen when it is read out
+    page_id: str = ""
+    answer: bool = False  # it answers what this call asked for
 
 
 @dataclass
@@ -209,20 +228,20 @@ class LineBridge(FrameProcessor):
     def __init__(
         self,
         line: Line,
-        manifest: Manifest,
         pages: Sequence[tuple[str, str]] = (),
         on_heard: Callable[[str], None] = lambda _page_id: None,
+        resumed: bool = False,
     ) -> None:
         super().__init__()
+        self._resumed = resumed  # the phone called again after its connection dropped
         self._opening = pages  # (pageId, text) the hub delivered and this call speaks before anything else
         self._pages = {page_id for page_id, _ in pages}
         self._on_heard = on_heard  # told each page id once its speech has played to the end
         self._playing: list[str] = []  # pages spoken but not yet played out
         self._line = line
         self._agent_name = AGENT_NAMES.get(line.target.agent, "Your agent")
-        self._manifest = manifest
-        self._approvals: dict[str, Approval] = {}
-        self._questions: dict[str, tuple[Question, ...]] = {}
+        self._manifest = line.manifest
+        self._cards: dict[str, ApprovalOpened | QuestionOpened] = {}  # open, oldest first
         self._phase = ""
         self._talk: Talk | None = None
         self._acks = 0
@@ -231,28 +250,33 @@ class LineBridge(FrameProcessor):
         self._requests = 0  # counts what this call asked for
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
         self._user_speaking = False
-        self._held: list[tuple[str, str]] = []  # event speech that waits for the user to finish, with its card's id
-        self._early: list[str] = []  # answers the agent spoke while a card was still open
+        self._floor = ""  # the card this call has asked about and waits on
+        self._given: dict[str, tuple[Answer, ...]] = {}  # answers so far to a card that asks several questions
+        self._held: list[_Waiting] = []
         self._deciding = ""  # the card this call is deciding now
         self._asking = ""  # the card that is the last thing this call said, or empty once anything else is said
         self._asked_at: float | None = None  # when that card finished playing
         self._utterance = 0  # counts what this call says
         self._begun: set[str] = set()  # cards whose speech at least started, whatever was said since
         self._talking_since: float | None = None  # when the caller began the words now being recognised
-        self._spoken = False
+        self._spoken = self._greeted = False
         self._routing = self._bot_speaking = False
         self._screen_sent: dict[str, Any] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     def start(self) -> None:
         """Start speaking line events, opening with a page, an open card or a greeting; call once the phone is connected."""
+        self._manifest = self._line.manifest  # control may have reached the line since the bridge was made
         self._spawn(self._consume_events())
         self._spawn(self._greet())
 
     async def _greet(self) -> None:
         await asyncio.sleep(_OPENING_WAIT)
         if not self._spoken:
-            await self._speak(greeting(self._agent_name))
+            holder = self._manifest.holder
+            limited = f"{self._agent_name} here. {holder} has control, so I can answer you but not take work yet. What to do is on your screen."
+            await self._speak(RESUMED if self._resumed else limited if holder else greeting(self._agent_name))
+        self._greeted = True
         await self._publish()
 
     async def cleanup(self) -> None:
@@ -271,9 +295,11 @@ class LineBridge(FrameProcessor):
             self._spoken = True
             self._utterance += 1
             self._asking, self._asked_at = card_id, None
-            await self.push_frame(TTSSpeakFrame(text=text))
             if card_id:
                 self._begun.add(card_id)
+                self._floor = card_id if self._answerable(card_id) else ""
+            await self.push_frame(TTSSpeakFrame(text=text))
+            if card_id:
                 reading = self._utterance  # an earlier reading of the same card, still queued, must not count for this one
                 await self.push_frame(CardPlayedFrame(card_id, lambda played: self._card_played(played, reading)))
 
@@ -285,37 +311,65 @@ class LineBridge(FrameProcessor):
         """The card a yes or no answers: the last thing said, heard to its end when the caller began to speak."""
         return self._asking if self._asking and self._asked_at is not None and self._asked_at <= since else None
 
+    def _answerable(self, card_id: str) -> bool:
+        card = self._cards[card_id]
+        kind, command = (card.approval, "decide") if isinstance(card, ApprovalOpened) else (card, "reply")
+        return command in self._manifest.commands and not kind.terminal_only
+
+    def _by_voice(self, card_id: str) -> bool:
+        card = self._cards[card_id]
+        return isinstance(card, QuestionOpened) or voice_approvable(card.approval)
+
+    def _question(self, card_id: str) -> Question:
+        """The question of a card that the next answer is for."""
+        return self._cards[card_id].questions[len(self._given.get(card_id, ()))]
+
+    def _card_speech(self, card_id: str) -> str:
+        card, can = self._cards[card_id], self._answerable(card_id)
+        if isinstance(card, ApprovalOpened):
+            return format_approval_speech(card.approval, can)
+        return format_question_speech(self._question(card_id), len(self._given.get(card_id, ())) + 1, len(card.questions), can)
+
     async def _read_again(self, card_id: str) -> None:
-        card = self._approvals.get(card_id)
-        text = format_approval_speech(card, "decide" in self._manifest.commands) if card else format_question_speech(self._questions[card_id])
-        await self._speak(f"Let me read that one out first. {text}", card_id)
+        await self._speak(f"Let me read that one out first. {self._card_speech(card_id)}", card_id)
 
     async def cannot_hear(self) -> None:
         """Say that speech recognition failed, so the caller is not left talking into silence."""
         await self._speak(_DEAF)
 
-    async def _speak_page(self, page_id: str, text: str) -> None:
-        self._playing.append(page_id)
-        await self._announce(text)
-
-    async def _announce(self, text: str, card_id: str = "") -> None:
+    async def _announce(self, waiting: _Waiting) -> None:
         self._spoken = True
-        if self._user_speaking:
-            self._held.append((text, card_id))
-        else:
-            await self._speak(text, card_id)
+        self._held.append(waiting)
+        await self._release()
 
-    async def _release_held(self) -> None:
-        if not self._user_speaking:
-            held, self._held = self._held, []
-            for text, card_id in held:
-                await self._speak(text, card_id)
+    async def _release(self) -> None:
+        """Say what waited, up to the next card that takes the floor."""
+        while not (self._user_speaking or self._deciding or self._floor):
+            # An agent PanVoice starts can speak and ask in one step: "I added it", before anyone allowed it.
+            early = bool(self._cards) and self._line.target.agent != "pancode"
+            if (item := next((w for w in self._held if not (w.answer and early)), None)) is None:
+                return
+            self._held.remove(item)
+            if item.page_id:
+                self._playing.append(item.page_id)
+            if item.answer:
+                self._answered = True
+                self._owed = self._phase not in _DONE
+            await self._speak(self._card_speech(item.card_id) if item.card_id else item.text, item.card_id)
 
-    async def _release_held_unless_answered(self) -> None:
+    async def _release_unless_answered(self) -> None:
         # The finished turn follows this frame at once; its answer is spoken before anything that arrived meanwhile.
         await asyncio.sleep(_TURN_FOLLOWS)
         if not self._routing:
-            await self._release_held()
+            await self._release()
+
+    def _close_card(self, card_id: str, allowed: bool = True) -> None:
+        """Forget a card that is settled, and after a no what the agent said as if it had been allowed."""
+        self._cards.pop(card_id, None)
+        self._floor = "" if self._floor == card_id else self._floor
+        self._given.pop(card_id, None)
+        untrue = not allowed and self._line.target.agent != "pancode"
+        self._held = [w for w in self._held if w.card_id != card_id and not (untrue and w.answer)]
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -346,7 +400,7 @@ class LineBridge(FrameProcessor):
             self._user_speaking = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_speaking = False
-            self._spawn(self._release_held_unless_answered())
+            self._spawn(self._release_unless_answered())
         await self.push_frame(frame, direction)
 
     def _owe_answer(self) -> None:
@@ -357,7 +411,7 @@ class LineBridge(FrameProcessor):
     async def _break_silence(self, request: int) -> None:
         """Say once that a slow answer is still coming. Never after an open card: a yes answers the last thing said."""
         await asyncio.sleep(_STILL_AFTER)
-        quiet = not (self._user_speaking or self._bot_speaking or self._routing or self._approvals or self._questions)
+        quiet = not (self._user_speaking or self._bot_speaking or self._routing or self._cards)
         if request == self._requests and self._owed and not self._answered and quiet:
             await self._speak("Still working on it.")
 
@@ -365,15 +419,16 @@ class LineBridge(FrameProcessor):
         """Send the call screen its state, open card and hints, when any of them changed."""
         cmds = self._manifest.commands
         card: dict[str, Any] | None = None
-        if self._approvals:
-            a = next(reversed(self._approvals.values()))
-            card = {"id": a.request_id, "kind": "approval", "title": f"{a.tool} · {a.action_class.replace('_', ' ')}",
-                    "text": a.reason, "voice": "decide" in cmds and voice_approvable(a), "tap": "decide" in cmds}
-        elif self._questions:
-            request_id, questions = next(reversed(self._questions.items()))
-            options = [o.label for o in questions[0].options] if len(questions) == 1 and not questions[0].multi_select else []
-            card = {"id": request_id, "kind": "question", "title": "Question", "text": questions[0].question,
-                    "options": options if "reply" in cmds else [], "voice": "reply" in cmds}
+        if card_id := self._current() or next(iter(self._cards), ""):
+            opened, can = self._cards[card_id], self._answerable(card_id)
+            card = {"id": card_id, "voice": can and self._by_voice(card_id), "tap": can}
+            if isinstance(opened, ApprovalOpened):
+                a = opened.approval
+                card |= {"kind": "approval", "title": f"{a.tool} · {a.action_class.replace('_', ' ')}", "text": a.reason, "target": a.target, "by": a.asked_by}
+            else:
+                q, count = self._question(card_id), len(opened.questions)
+                card |= {"kind": "question", "title": f"Question {len(self._given.get(card_id, ())) + 1} of {count}" if count > 1 else "Question",
+                         "text": q.question, "options": [o.label for o in q.options] if can else []}
         screen = {
             "type": "panos",
             "name": self._agent_name,
@@ -388,57 +443,47 @@ class LineBridge(FrameProcessor):
 
     async def tap(self, message: dict[str, Any]) -> None:
         """An Approve, Deny or option tap on the call screen. A tap decides any card, voice-approvable or not."""
-        request_id, cmds = str(message.get("id")), self._manifest.commands
+        card_id = str(message.get("id"))
         try:
-            if request_id in self._approvals and "decide" in cmds:
-                await self._decide(request_id, message.get("allow") is True)
-            elif request_id in self._questions and "reply" in cmds and isinstance(option := message.get("option"), str):
-                await self._line.reply(request_id, (Answer(options=(option,)),))
-                self._questions.pop(request_id, None)
-                await self._speak("Sent.")
+            if card_id not in self._cards or card_id == self._deciding or not self._answerable(card_id):
+                pass
+            elif isinstance(self._cards[card_id], ApprovalOpened):
+                await self._decide(card_id, message.get("allow") is True)
+            elif isinstance(option := message.get("option"), str):
+                await self._reply(card_id, Answer(options=(option,)))
         except LineError as exc:
             await self._speak(str(exc))
+        await self._release()
         await self._publish()
 
     async def _decide(self, card_id: str, allow: bool) -> None:
-        card, self._deciding = self._approvals[card_id], card_id
+        card, self._deciding = self._cards[card_id].approval, card_id
         try:
             await self._line.decide(card_id, allow)
+            self._close_card(card_id, allow)
+            await self._speak(format_verdict_speech(card, allow))
         finally:
             self._deciding = ""
-        self._approvals.pop(card_id, None)
-        await self._speak(format_verdict_speech(card, allow))
-        await self._card_settled(allow)
 
-    async def _card_settled(self, allowed: bool) -> None:
-        """Speak what the agent said while cards were open once all are approved. After a no it is not true, so drop it."""
-        if not allowed:
-            self._early.clear()
-        elif not self._approvals:
-            early, self._early = self._early, []
-            for text in early:
-                await self._answer(text)
+    async def _reply(self, card_id: str, answer: Answer) -> None:
+        given = (*self._given.get(card_id, ()), answer)
+        if len(given) < len(self._cards[card_id].questions):
+            self._given[card_id] = given
+            return await self._speak(self._card_speech(card_id), card_id)
+        self._deciding = card_id
+        try:
+            await self._line.reply(card_id, given)
+            self._close_card(card_id)
+            await self._speak("Sent.")
+        finally:
+            self._deciding = ""
 
-    async def _answer(self, text: str) -> None:
-        self._answered = True
-        self._owed = self._phase not in _DONE
-        await self._announce(text)
+    def _current(self) -> str:
+        """The card an answer is about: the one with the floor, else the first this call can answer."""
+        return self._floor or next(filter(self._answerable, self._cards), "")
 
     async def _no_control(self) -> None:
         await self._speak(f"{self._manifest.holder} has control of this session, so I can't do that from here. How to hand it over is on your screen.")
-
-    async def _verdict(self, allow: bool, asked: str | None) -> None:
-        """Take a yes or no for the card the caller was asked about, or read a card out so it can be answered."""
-        if self._manifest.holder:
-            return await self._no_control()
-        by_voice = lambda card_id: "decide" in self._manifest.commands and voice_approvable(self._approvals[card_id])
-        if asked in self._approvals:
-            if not by_voice(asked):
-                return await self._speak(_TAP)
-            return await self._decide(asked, allow)
-        # No open card was the last thing the caller heard in full, so the answer may be to something else.
-        newest = next(reversed(self._approvals))
-        await (self._read_again(newest) if by_voice(newest) else self._speak(_TAP))
 
     async def _route(self, text: str, since: float) -> None:
         cmds = self._manifest.commands
@@ -455,30 +500,33 @@ class LineBridge(FrameProcessor):
                 await self._line.interrupt()
                 self._owed = False
                 return await self._speak("Stopped.")
-            asked, verdict = self._asked(since), yes_or_no(text)
-            question_id, questions = next(reversed(self._questions.items()), ("", ()))
-            q = questions[0] if len(questions) == 1 else None
-            label = match_option(text, q) if q else None
-            # Free text answers a question unless talk is there to discuss a question that has options.
-            answers = "reply" in cmds and q is not None and bool(label or (q.allow_free_text and not (q.options and "talk" in cmds)))
-            if self._approvals:
-                if verdict is not None and not (answers and asked == question_id):
-                    return await self._verdict(verdict, asked)
+            asked, verdict, current = self._asked(since), yes_or_no(text), self._current()
+            card = self._cards.get(current)
+            if verdict is not None and self._cards and card is None:
+                return await (self._no_control() if self._manifest.holder else self._speak(_TERMINAL))
+            if isinstance(card, ApprovalOpened):
+                if verdict is not None:
+                    if not self._by_voice(current):
+                        return await self._speak(_TAP)
+                    # Unless the card was the last thing the caller heard in full, the answer may be to something else.
+                    return await (self._decide(current, verdict) if asked == current else self._read_again(current))
                 # Without talk nothing could discuss the card, and a say would only queue behind it.
-                if verdict is None and "talk" not in cmds and "decide" in cmds and voice_approvable(next(reversed(self._approvals.values()))):
-                    return await self._read_again(next(reversed(self._approvals)))
-            if questions:
-                if answers:
+                if "talk" not in cmds and self._by_voice(current):
+                    return await self._read_again(current)
+            elif card is not None:
+                q = self._question(current)
+                label = match_option(text, q)
+                # Free text answers a question unless talk is there to discuss a question that has options.
+                if label or (q.allow_free_text and not (q.options and "talk" in cmds)):
                     # An option may be named before the question ends; anything else needs the question heard.
-                    named = label and verdict is None and question_id in self._begun
-                    if asked != question_id and not named:
-                        return await self._read_again(question_id)
-                    await self._line.reply(question_id, (Answer(options=(label,)) if label else Answer(text=text),))
-                    self._questions.pop(question_id, None)
-                    return await self._speak("Sent.")
+                    named = label and verdict is None and current in self._begun
+                    if asked != current and not named:
+                        return await self._read_again(current)
+                    return await self._reply(current, Answer(options=(label,)) if label else Answer(text=text))
                 if "talk" not in cmds:
                     return await self._speak("Please answer the open question on your screen.")
-            await self._release_held()
+            self._floor = ""
+            await self._release()
             if "talk" in cmds:
                 self._talk = talk = await self._line.talk(text, "voice")
                 self._spawn(self._settle(talk))
@@ -518,7 +566,7 @@ class LineBridge(FrameProcessor):
             logger.exception("Routing a user turn failed")
         finally:
             self._routing = False
-            await self._release_held()
+            await self._release()
             await self._publish()
 
     def _ack(self, text: str) -> str:
@@ -539,7 +587,7 @@ class LineBridge(FrameProcessor):
 
     async def _consume_events(self) -> None:
         for page_id, text in self._opening:
-            await self._speak_page(page_id, text)
+            await self._announce(_Waiting(text, page_id=page_id))
         try:
             async for event in self._line.events():
                 match event:
@@ -548,43 +596,40 @@ class LineBridge(FrameProcessor):
                         if phase in _DONE and self._owed and (self._answered or self._screen):
                             self._owed = False
                             if not self._answered:
-                                await self._announce(spoken_gist(self._screen))
+                                await self._announce(_Waiting(spoken_gist(self._screen)))
                         elif phase == "idle" and self._line.target.agent != "pancode":
                             self._owed = False  # an ACP turn that ended with nothing to say, such as a denied Codex command
                     case Said(text=text, kind="response") if self._owed:
-                        # An ACP agent can speak and ask in one step: "I added it", before anyone allowed it. PanCode's
-                        # open card may be another worker's, so its answers do not wait.
-                        if self._approvals and self._line.target.agent != "pancode":
-                            self._early.append(text)
-                        else:
-                            await self._answer(text)
+                        await self._announce(_Waiting(text, answer=True))
                     case Said(text=text, kind="screen") if self._owed:
                         self._screen = text
-                    case ApprovalOpened(approval=a) if a.request_id not in self._approvals:
-                        self._approvals[a.request_id] = a
-                        await self._announce(format_approval_speech(a, "decide" in self._manifest.commands), a.request_id)
-                    case ApprovalClosed(request_id=request_id, status=status):
-                        known = self._approvals.pop(request_id, None)
-                        self._held = [(text, card_id) for text, card_id in self._held if card_id != request_id]
-                        if known and request_id != self._deciding:  # answered elsewhere, or cancelled
-                            await self._card_settled(status == "granted")
-                    case QuestionOpened(request_id=request_id, questions=questions) if request_id not in self._questions:
-                        self._questions[request_id] = questions
-                        await self._announce(format_question_speech(questions), request_id)
-                    case QuestionClosed(request_id=request_id):
-                        self._questions.pop(request_id, None)
-                        self._held = [(text, card_id) for text, card_id in self._held if card_id != request_id]
+                    case ApprovalOpened() | QuestionOpened():
+                        card_id = event.approval.request_id if isinstance(event, ApprovalOpened) else event.request_id
+                        if card_id not in self._cards:
+                            self._cards[card_id] = event
+                            await self._announce(_Waiting(card_id=card_id))
+                    case ApprovalClosed(request_id=card_id) | QuestionClosed(request_id=card_id):
+                        self._close_card(card_id, not isinstance(event, ApprovalClosed) or event.status == "granted")
+                        await self._release()
                     # A completion is news unless the answer this call is owed will cover it; a failure always is.
                     case RunEvent(kind="run.completed" | "run.failed" as kind) if kind == "run.failed" or not self._owed:
-                        await self._announce(event.summary())
+                        await self._announce(_Waiting(event.summary()))
                     case Page(page_id=page_id, text=text) if page_id not in self._pages and event.expires_at > time.time():
                         self._pages.add(page_id)
-                        await self._speak_page(page_id, text)
+                        await self._announce(_Waiting(text, page_id=page_id))
                     case ManifestChanged(manifest=manifest):
-                        self._manifest = manifest
+                        gained, self._manifest = bool(self._manifest.holder) and not manifest.holder, manifest
+                        if self._floor and not self._answerable(self._floor):
+                            self._floor = ""
+                        if gained and self._greeted:
+                            await self._announce(_Waiting("I can take work now."))
+                            if card_id := self._current():
+                                await self._announce(_Waiting(card_id=card_id))
+                        await self._release()
                     case Closed():
                         # Nobody is left to talk to: say so, let it play out and end the call.
                         await self._speak("The session has closed.")
+                        await self.push_frame(OutputTransportMessageUrgentFrame(message={"type": "ended", "notice": "The session has closed."}))
                         await self.push_frame(EndWorkerFrame(reason="session closed"))
                 await self._publish()
         except Exception:

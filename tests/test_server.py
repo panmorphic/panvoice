@@ -87,10 +87,10 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             assert (ev["type"], ev["session"], ev["request_id"], ev["tool"], ev["action_class"], ev["voice_approvable"]) == (
                 "approval", "s1", "r1", "bash", "git_destructive", False,
             )
-            assert (received[1]["type"], received[1]["request_id"]) == ("question", "q1")
+            assert (received[1]["type"], received[1]["request_id"]) == ("question", "s1:q1")
 
             assert (await client.post("/api/approvals/r1", json={"allow": True})).json() == {"detail": "answered"}
-            assert (await client.post("/api/questions/q1", json={"answers": [{"options": ["main"], "text": ""}]})).json() == {"detail": "answered"}
+            assert (await client.post("/api/questions/s1:q1", json={"answers": [{"options": ["main"], "text": ""}]})).json() == {"detail": "answered"}
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("100.64.0.9", 50000)), base_url="http://test") as rc:
             assert (await rc.get("/api/push/key")).status_code == 403
@@ -210,7 +210,7 @@ async def test_pages_push_by_urgency_ack_and_no_double_push_after_restart(monkey
     pushed.clear()
     hub = WatchHub(PushService(state_dir=tmp_path / "live"))
     monkeypatch.setattr(hub._push, "notify", notify)
-    hub.live_calls[(None, "s1")] += 1
+    hub._call_lines[(None, "s1")] = None
     await hub.watch("s1")
     for _ in range(60):
         if len(acks.read_text().split()) == 9:

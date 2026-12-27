@@ -1,6 +1,7 @@
 """What a spoken yes may approve: a card this call read out in full, for a command PanVoice recognises as routine."""
 
 import asyncio
+import time
 
 import pytest
 import pytest_asyncio
@@ -16,13 +17,16 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from panvoice import acp, pancode
 from panvoice.line import (
+    Answer,
     Approval,
     ApprovalClosed,
     ApprovalOpened,
     Manifest,
     Option,
+    Page,
     Question,
     QuestionOpened,
+    RunEvent,
     Target,
     voice_approvable,
 )
@@ -33,16 +37,17 @@ class _Line:
     target = Target("s1", agent="claude")
 
     def __init__(self) -> None:
+        self.manifest = Manifest(frozenset({"say", "decide", "reply"}))
         self.decided: list[tuple[str, bool]] = []
-        self.replied: list[str] = []
+        self.replied: list[tuple] = []
         self.queue: asyncio.Queue = asyncio.Queue()
 
     async def decide(self, request_id: str, allow: bool) -> str:
         self.decided.append((request_id, allow))
         return "ok"
 
-    async def reply(self, request_id: str, _answers) -> str:
-        self.replied.append(request_id)
+    async def reply(self, request_id: str, answers) -> str:
+        self.replied.append((request_id, answers))
         return "ok"
 
     async def events(self):
@@ -55,7 +60,7 @@ class _Call:
 
     def __init__(self) -> None:
         self.line = _Line()
-        self.bridge = LineBridge(self.line, Manifest(frozenset({"say", "decide", "reply"})))
+        self.bridge = LineBridge(self.line)
         self.said: list[str] = []
         self.marks: list = []
         self.bridge.push_frame = self._push  # type: ignore[method-assign]
@@ -161,26 +166,43 @@ async def test_yes_begun_before_the_card_ended_does_not_count(call):
 
 
 @pytest.mark.asyncio
-async def test_yes_meant_for_a_closed_card_never_moves_to_an_older_one(call):
-    await call.opens(_card("a", "Run the tests."))
-    await call.plays_out()
-    await call.opens(_card("b", "Run the linter."))
+async def test_yes_meant_for_a_closed_card_never_moves_to_the_next_one(call):
+    await call.opens(_card("a", "Run the tests."), _card("b", "Run the linter."))
     await call.plays_out()
     await call.starts_talking()
-    await call.opens(ApprovalClosed("b", "granted"))
+    await call.opens(ApprovalClosed("a", "granted"))
     await call.finishes("yes")
-    assert call.line.decided == []
+    assert call.line.decided == [] and "Run the linter." in call.said[-1]
 
 
 @pytest.mark.asyncio
-async def test_yes_after_a_question_does_not_approve_the_card_before_it(call):
-    question = QuestionOpened("q", (Question("Which branch?", options=(Option("main"), Option("dev")), allow_free_text=False),))
-    await call.opens(_card("a", "Run the tests."))
-    await call.plays_out()
-    await call.opens(question)
+async def test_nothing_is_said_over_a_card_until_it_is_answered(call):
+    question = QuestionOpened("q", (Question("Which branch?", options=(Option("main"), Option("dev"))), Question("Which port?")))
+    news = RunEvent("run.completed", {"agentId": "coder"})
+    page = Page("pg", "I need you.", "high", time.time() + 60)
+    await call.opens(_card("a", "Run the tests."), news, question, page)
+    assert len(call.said) == 2 and "Run the tests." in call.said[-1]
     await call.plays_out()
     await call.says("yes")
-    assert call.line.decided == [] and call.line.replied == []
+    assert call.line.decided == [("a", True)]
+    # What waited follows in order, up to the next card, which asks its questions one at a time.
+    assert call.said[2:] == ["Approved: run the tests.", "The coder finished.", "Question 1 of 2. Which branch? Options: main, dev."]
+    await call.plays_out()
+    await call.says("dev")
+    assert call.said[-1] == "Question 2 of 2. Which port?" and call.line.replied == []
+    await call.plays_out()
+    await call.says("eighty eighty")
+    assert call.line.replied == [("q", (Answer(options=("dev",)), Answer(text="eighty eighty")))]
+    assert call.said[-2:] == ["Sent.", "I need you."]
+
+
+@pytest.mark.asyncio
+async def test_a_card_only_the_terminal_may_answer_is_never_asked(call):
+    await call.opens(QuestionOpened("q", (Question("Merge it?", options=(Option("yes"), Option("no"))),), terminal_only=True))
+    assert call.said[-1].endswith("it waits for an answer in the terminal.")
+    await call.says("yes")
+    await call.bridge.tap({"id": "q", "option": "yes"})
+    assert call.line.replied == [] and call.said[-1] == "That one can only be answered in the session's own terminal."
 
 
 @pytest.mark.asyncio
@@ -218,30 +240,10 @@ async def test_an_earlier_reading_does_not_count_for_the_one_still_playing(call)
 
 
 @pytest.mark.asyncio
-async def test_yes_while_a_second_card_is_being_read_decides_neither(call):
-    await call.opens(_card("a", "Run the tests."))
-    await call.plays_out()
-    await call.opens(_card("b", "Run the linter."))
-    call.interrupted()
-    await call.says("yes")
-    assert call.line.decided == []
-    assert "Run the linter." in call.said[-1] and "Run the tests." not in call.said[-1]
-    await call.plays_out()
-    await call.says("no")
-    assert call.line.decided == [("b", False)] and call.said[-1] == "Denied: run the linter."
-    # The first card is still open, and was not the last thing asked.
-    await call.says("yes")
-    assert call.line.decided == [("b", False)] and "Run the tests." in call.said[-1]
-    await call.plays_out()
-    await call.says("yes")
-    assert call.line.decided == [("b", False), ("a", True)] and call.said[-1] == "Approved: run the tests."
-
-
-@pytest.mark.asyncio
 async def test_a_tap_is_confirmed_by_name_too(call):
     await call.opens(_card("a", "Run the tests."), ApprovalOpened(Approval("b", "Write", "write", "src/a.py")))
     await call.bridge.tap({"id": "a", "allow": True})
-    assert call.said[-1] == "Approved: run the tests."
+    assert call.said[-2] == "Approved: run the tests."
     await call.bridge.tap({"id": "b", "allow": False})
     assert call.said[-1] == "Denied: the Write request."  # its path is on the screen, never read aloud
 
@@ -348,7 +350,7 @@ def test_reading_a_project_file_may_be_approved_by_voice():
 
 def _pancode_card(tool: str, action_class: str, target: str | None = None, **more) -> Approval:
     request = {"requestId": "r", "tool": tool, "actionClass": action_class, "origin": {"kind": "main"}, "reason": f"{tool} needs operator confirmation", **more}
-    return pancode._event({"type": "approval.open", "request": {**request, **({"target": target} if target is not None else {})}}).approval
+    return pancode._event({"type": "approval.open", "request": {**request, **({"target": target} if target is not None else {})}}, "s1").approval
 
 
 @pytest.mark.parametrize(

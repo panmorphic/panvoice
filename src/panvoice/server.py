@@ -10,7 +10,7 @@ import re
 import secrets
 import socket
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -37,7 +37,6 @@ from panvoice.line import (
     Line,
     LineError,
     LineEvent,
-    Manifest,
     ManifestChanged,
     Page,
     Phase,
@@ -181,12 +180,13 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
                 "type": "approval", **base, "request_id": a.request_id, "tool": a.tool,
                 "action_class": a.action_class, "reason": a.reason,
                 "consequence": list(a.consequence), "voice_approvable": voice_approvable(a),
+                "target": a.target, "asked_by": a.asked_by, "terminal_only": a.terminal_only,
             }
         case ApprovalClosed(request_id=request_id, status=status):
             return {"type": "approval_closed", **base, "request_id": request_id, "status": status}
-        case QuestionOpened(request_id=request_id, questions=questions):
+        case QuestionOpened(request_id=request_id, questions=questions, terminal_only=terminal_only):
             return {
-                "type": "question", **base, "request_id": request_id,
+                "type": "question", **base, "request_id": request_id, "terminal_only": terminal_only,
                 "questions": [
                     {
                         "question": q.question, "header": q.header,
@@ -210,7 +210,6 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
 class _WatchedEntry:
     key: tuple[str | None, str]
     line: Line
-    manifest: Manifest
     task: asyncio.Task[None] | None = None
     open_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
     open_questions: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -237,7 +236,6 @@ class WatchHub:
         # "heard" turns true once a call to that session has played the page to the end.
         self._pages_path = self._push.state_dir / "pages.json"
         self._pages: dict[str, dict[str, Any]] = self._load_pages()
-        self.live_calls: Counter[tuple[str | None, str]] = Counter()  # calls in progress, by (host, session)
         self._call_lines: dict[tuple[str | None, str], Line] = {}  # the line of each call in progress
         self._page_tasks: set[asyncio.Task[None]] = set()
         self._close_reasons: dict[tuple[str | None, str], str] = {}
@@ -286,12 +284,12 @@ class WatchHub:
                 "urgency": page.urgency, "expires_at": page.expires_at, "heard": False,
             }
             # A live call to the session speaks the page itself, so the phone does not buzz mid-call.
-            if not self.live_calls[entry.key] and not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
+            if entry.key not in self._call_lines and not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
                 return  # no push service took it, so it stays unacked and PanCode replays it to the next attach
             self._pages[page.page_id] = record
             self._save_pages()
             self._broadcast(record)
-        if "page.ack" in entry.manifest.commands:
+        if "page.ack" in entry.line.manifest.commands:
             with suppress(LineError):
                 await entry.line.ack_page(page.page_id)
 
@@ -313,17 +311,17 @@ class WatchHub:
         write_private_file(self._watched_path, json.dumps(records, indent=2).encode("utf-8"))
 
     def _register_entry(
-        self, key: tuple[str | None, str], line: Line, manifest: Manifest, watched_at: float
+        self, key: tuple[str | None, str], line: Line, watched_at: float
     ) -> _WatchedEntry:
         host, session = key
-        entry = _WatchedEntry(key=key, line=line, manifest=manifest)
+        entry = _WatchedEntry(key=key, line=line)
         self._entries[key] = entry
         self._close_reasons.pop(key, None)
         entry.task = asyncio.create_task(self._pump(entry))
         self._broadcast(
             {
                 "type": "watched", "session": session, "host": host,
-                "role": entry.line.role, "commands": sorted(entry.manifest.commands), "notice": entry.manifest.notice, "watched_at": watched_at,
+                "role": entry.line.role, "commands": sorted(entry.line.manifest.commands), "notice": entry.line.manifest.notice, "watched_at": watched_at,
             }
         )
         return entry
@@ -334,7 +332,7 @@ class WatchHub:
             entry = self._entries.get(key)
             result[key] = {
                 "callable": entry is not None,
-                "notice": entry.manifest.notice if entry is not None else "",
+                "notice": entry.line.manifest.notice if entry is not None else "",
                 "watched_at": watched_at,
                 "close_reason": None if entry is not None else self._close_reasons.get(key),
             }
@@ -396,7 +394,7 @@ class WatchHub:
         host, session = key
         line = _make_line(session, host, _pancode_bin())
         try:
-            manifest = await line.open()
+            await line.open()
         except (LineError, OSError) as exc:
             await line.close()
             self._close_reasons.setdefault(key, str(exc))
@@ -414,7 +412,7 @@ class WatchHub:
             if self._closing or key in self._entries or key not in self._watched:
                 await line.close()
                 return
-            self._register_entry(key, line, manifest, self._watched[key])
+            self._register_entry(key, line, self._watched[key])
 
     async def watch(self, session: str, host: str | None = None) -> _WatchedEntry:
         norm_host = _normalize_host(host)
@@ -427,7 +425,7 @@ class WatchHub:
 
             line = _make_line(session, norm_host, _pancode_bin())
             try:
-                manifest = await line.open()
+                await line.open()
             except BaseException:  # a phone that gives up waiting cancels this
                 await line.close()
                 raise
@@ -435,7 +433,7 @@ class WatchHub:
             now = time.time()
             self._watched[key] = now
             self._save_watched()
-            return self._register_entry(key, line, manifest, now)
+            return self._register_entry(key, line, now)
 
     async def unwatch(self, session: str, host: str | None = None) -> None:
         """Forget a watched session: no more pushes, no re-attach, gone from the inbox."""
@@ -458,8 +456,6 @@ class WatchHub:
                         self._page_tasks.add(task)
                         task.add_done_callback(self._page_tasks.discard)
                     continue
-                if isinstance(event, ManifestChanged):
-                    entry.manifest = event.manifest
                 payload = _serialize_event(session, host, event, role=entry.line.role)
                 if isinstance(event, ApprovalOpened):
                     a = event.approval
@@ -469,7 +465,7 @@ class WatchHub:
                         {
                             "kind": "approval", "session": session, "host": host,
                             "request_id": a.request_id, "tool": a.tool, "action_class": a.action_class,
-                            "reason": a.reason, "voice_approvable": voice_approvable(a),
+                            "reason": a.reason, "target": a.target, "terminal_only": a.terminal_only, "voice_approvable": voice_approvable(a),
                         }
                     )
                 elif isinstance(event, ApprovalClosed):
@@ -550,19 +546,23 @@ class WatchHub:
 
     @asynccontextmanager
     async def calling(self, key: tuple[str | None, str], line: Line) -> AsyncIterator[None]:
-        """A call in progress. PanCode gives control to one link, so the watched line lends its own for the call."""
-        self.live_calls[key] += 1
+        """A call in progress. PanCode gives control to one link, so the line that has it lends it for the call.
+
+        A session has one call at a time. A phone that lost its network calls again while its old call still waits
+        for it, so the new call takes over control from the old one.
+        """
+        entry = self._entries.get(key)
+        giver = self._call_lines.get(key) or (entry.line if entry is not None else None)
         self._call_lines[key] = line
         try:
-            if (entry := self._entries.get(key)) is not None:
-                await self._pass_control(entry.line, line)
+            if giver is not None:
+                await self._pass_control(giver, line)
             yield
         finally:
-            self.live_calls[key] -= 1
             if self._call_lines.get(key) is line:
                 del self._call_lines[key]
-            if (entry := self._entries.get(key)) is not None:
-                await self._pass_control(line, entry.line)
+                if (entry := self._entries.get(key)) is not None:
+                    await self._pass_control(line, entry.line)
 
     @staticmethod
     async def _pass_control(giver: Line, taker: Line) -> None:
@@ -573,12 +573,12 @@ class WatchHub:
     def _acting_line(self, entry: _WatchedEntry) -> Line:
         """The line that may act on the session: a call's while that call holds control, else the watched one."""
         call = self._call_lines.get(entry.key)
-        return call if isinstance(call, AttachLine) and entry.manifest.notice and not call.manifest.notice else entry.line
+        return call if isinstance(call, AttachLine) and entry.line.manifest.notice and not call.manifest.notice else entry.line
 
     async def say(self, session: str, text: str, host: str | None = None) -> str:
         if (entry := self._find_entry(session, host)) is None:
             raise KeyError(f"session {session!r} is not watched")
-        if "talk" not in entry.manifest.commands:
+        if "talk" not in entry.line.manifest.commands:
             return await self._acting_line(entry).say(text)
         # A typed talk streams into the thread as one said event that grows clause by clause.
         talk = await self._acting_line(entry).talk(text, "text")
@@ -631,6 +631,7 @@ class OfferRequest(BaseModel):
     pc_id: str | None = None
     session: str = Field(min_length=1)
     host: str | None = None
+    resumed: bool = False  # the phone's connection dropped and it calls again by itself
 
 
 class WatchRequest(BaseModel):
@@ -675,7 +676,21 @@ def create_app() -> FastAPI:
     webrtc_handler = SmallWebRTCRequestHandler()
     call_tasks: set[asyncio.Task[None]] = set()
     call_lines: set[Line] = set()
-    call_pcs: dict[str, tuple[SmallWebRTCConnection, asyncio.Task[None]]] = {}
+    calls: dict[str, tuple[tuple[str | None, str], SmallWebRTCConnection, asyncio.Task[None]]] = {}  # by pc_id
+
+    async def end_call(pc_id: str, notice: str = "") -> bool:
+        if (call := calls.pop(pc_id, None)) is None:
+            return False
+        _key, connection, task = call
+        if notice:  # without one, a phone that still listens takes the end for a dropped connection and calls again
+            with suppress(Exception):
+                connection.send_app_message({"type": "ended", "notice": notice})
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        with suppress(Exception):
+            await connection.disconnect()
+        return True
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -711,12 +726,12 @@ def create_app() -> FastAPI:
     async def offer(body: OfferRequest) -> dict[str, str]:
         from panvoice.voice import run_call  # imported here so the daemon's other routes load without the voice stack
 
-        target_session, host = body.session.strip(), body.host
+        key = (_normalize_host(body.host), body.session.strip())
         # Open the line before answering, so a session that cannot take the call fails here with its reason
         # instead of connecting the phone to a call with no one on it.
-        line = _make_line(target_session, _normalize_host(host), _pancode_bin())
+        line = _make_line(key[1], key[0], _pancode_bin())
         try:
-            manifest = await line.open()
+            await line.open()
         except (LineError, OSError) as exc:
             await line.close()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -726,13 +741,15 @@ def create_app() -> FastAPI:
         async def on_connection(connection: SmallWebRTCConnection) -> None:
             nonlocal connected
             connected = True
+            earlier = [pc_id for pc_id, call in calls.items() if call[0] == key]
 
             async def _run() -> None:
-                key = (_normalize_host(host), target_session)
                 try:
                     async with hub.calling(key, line):
+                        for pc_id in earlier:
+                            await end_call(pc_id, "The call moved to another phone.")
                         # A page this session sent is the call's first line, as a tap on its push expects.
-                        await run_call(connection, line, manifest, hub.unheard_pages(target_session, key[0]), hub.heard)
+                        await run_call(connection, line, hub.unheard_pages(key[1], key[0]), hub.heard, body.resumed)
                 except Exception:
                     logger.exception("Voice call failed for pc_id=%s", connection.pc_id)
                 finally:
@@ -741,13 +758,12 @@ def create_app() -> FastAPI:
 
             task = asyncio.create_task(_run())
             call_tasks.add(task)
-            call_pcs[connection.pc_id] = (connection, task)
+            calls[connection.pc_id] = (key, connection, task)
 
             def _cleanup_call(done_task: asyncio.Task[None], pc_id: str = connection.pc_id) -> None:
                 call_tasks.discard(done_task)
-                entry = call_pcs.get(pc_id)
-                if entry is not None and entry[1] is done_task:
-                    call_pcs.pop(pc_id, None)
+                if (call := calls.get(pc_id)) is not None and call[2] is done_task:
+                    calls.pop(pc_id)
 
             task.add_done_callback(_cleanup_call)
 
@@ -774,17 +790,7 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/offer")
     async def offer_delete(pc_id: str) -> dict[str, bool]:
-        entry = call_pcs.pop(pc_id, None)
-        if entry is None:
-            return {"closed": False}
-        connection, task = entry
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await task
-        with suppress(Exception):
-            await connection.disconnect()
-        return {"closed": True}
+        return {"closed": await end_call(pc_id)}
 
     @app.get("/api/sessions")
     async def sessions() -> dict[str, list[dict[str, Any]]]:
@@ -849,7 +855,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {
             "session": entry.key[1], "host": entry.key[0],
-            "role": entry.line.role, "commands": sorted(entry.manifest.commands), "notice": entry.manifest.notice,
+            "role": entry.line.role, "commands": sorted(entry.line.manifest.commands), "notice": entry.line.manifest.notice,
         }
 
     @app.delete("/api/watch")

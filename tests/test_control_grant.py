@@ -125,7 +125,8 @@ async def test_a_call_borrows_the_watched_lines_control_and_returns_it(terminal,
 @pytest.mark.asyncio
 async def test_a_call_says_who_has_control_and_never_asks_for_a_yes_it_cannot_give(terminal):
     line = _line()
-    bridge = LineBridge(line, await line.open())
+    await line.open()
+    bridge = LineBridge(line)
     said: list[str] = []
     screens: list[dict] = []
 

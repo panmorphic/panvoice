@@ -20,7 +20,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
-from panvoice.line import Line, Manifest
+from panvoice.line import Line
 from panvoice.voice.bridge import CardPlayed, LineBridge
 from panvoice.voice.latency import TurnLatencyObserver
 from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, create_stt
@@ -78,15 +78,16 @@ rtcrtpreceiver.JitterBuffer = lambda capacity, prefetch=0, is_video=False: _Jitt
 async def run_call(
     connection: SmallWebRTCConnection,
     line: Line,
-    manifest: Manifest,
     pages: Sequence[tuple[str, str]],
     on_heard: Callable[[str], None],
+    resumed: bool = False,
 ) -> None:
     """Run one voice call on an opened line over SmallWebRTC until the peer disconnects; the caller closes the line.
 
-    Pages are spoken first, and on_heard gets each page id once its speech played out.
+    Pages are spoken first, and on_heard gets each page id once its speech played out. A resumed call is one the phone
+    dialled again after its connection dropped.
     """
-    bridge = LineBridge(line, manifest, pages, on_heard)
+    bridge = LineBridge(line, pages, on_heard, resumed)
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(

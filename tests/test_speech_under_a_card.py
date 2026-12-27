@@ -86,7 +86,7 @@ async def test_a_decision_that_fails_leaves_the_card_open(call):  # noqa: F811
     call.line.decide = decide
     await call.opens(_card("a", "Edit the file."), DONE)
     await call.bridge.tap({"id": "a", "allow": True})
-    assert call.said[-1] == "no allow option" and "a" in call.bridge._approvals
+    assert call.said[-1] == "no allow option" and "a" in call.bridge._cards
 
 
 def _edit(title: str, path: str) -> Approval:

@@ -841,6 +841,10 @@ class AcpLine:
         self._queue: asyncio.Queue[LineEvent] | None = None
         self._closed = False
 
+    @property
+    def manifest(self) -> Manifest:
+        return self._session.manifest
+
     def _live(self) -> _AcpSession:
         if self._closed:
             raise LineError("line is closed")

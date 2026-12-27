@@ -1,9 +1,9 @@
-"""The PanCode line, over PanCode's attach protocol (v2 with v1 fallback).
+"""The PanCode line, over PanCode's attach protocol v2, which PanCode has spoken alone since 0.9.11.
 
 A PanCode terminal session admits attach clients after its operator runs
 `/attach observe|approve|pair`; that word is the most this line can do.
-`pancode session attach <id> --json --protocol 2` relays the protocol as NDJSON
-on stdio, so a session on another machine is reached by running it over ssh.
+`pancode session attach <id> --json` relays the protocol as NDJSON on stdio,
+so a session on another machine is reached by running it over ssh.
 
 Wire source: pancode src/domains/attach/protocol.ts (events and commands),
 src/cli/session-attach.ts (stdio relay), src/interactive/attach-host.ts.
@@ -51,6 +51,8 @@ from panvoice.line import (
 
 logger = logging.getLogger(__name__)
 
+_PROTOCOL = 2
+
 # What only the holder of a session's input control may send; each carries the grant the host gave that holder.
 HOLDER_COMMANDS = frozenset({"say", "interrupt", "decide", "reply"})
 _CONTROL_WAIT = 1.0  # seconds for a host whose manifest lists control.view to say who holds control; it follows hello at once
@@ -58,8 +60,6 @@ _SURFACES = {"tui": "The terminal", "gui": "The PanCode app", "acp": "Another ap
 
 # Seconds before a host that does not answer is given up on, ssh connection included. A side question runs a model.
 _CLI_TIMEOUT, _START_TIMEOUT, _HELLO_TIMEOUT, _REPLY_TIMEOUT, _ASK_TIMEOUT = 20.0, 90.0, 20.0, 30.0, 180.0
-
-ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
 # The PanCode cards a spoken yes may answer, by tool and the class PanCode gives it. PanCode calls every shell command
 # its patterns do not lift "execute", and the wire carries only a clipped, redacted preview of it with no folder, so
@@ -258,14 +258,13 @@ async def start_session(
 
 
 def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:
-    if isinstance(wire := raw.get("manifest"), dict):
-        cmds = {
-            "decide" if name in ("approve", "deny") else name
-            for name in wire.get("commands", ())
-            if name in ("approve", "deny") or name in COMMANDS
-        }
-        return Manifest(commands=frozenset(cmds))
-    return Manifest(commands=ROLE_COMMANDS.get(raw.get("role", ""), frozenset()))
+    names = {"decide" if name in ("approve", "deny") else name for name in raw["manifest"]["commands"]}
+    return Manifest(commands=frozenset(names & COMMANDS))
+
+
+def _question_id(session: str, request_id: str) -> str:
+    """PanCode counts its questions q1, q2 in every process, so on its own such an id also names another session's question."""
+    return f"{session}:{request_id}"
 
 
 def _parse_question(raw: dict[str, Any]) -> Question:
@@ -286,22 +285,29 @@ def _needs_tap(request: dict[str, Any]) -> bool:
     return tool != "dispatch" and (not target or "more characters" in target or sensitive(target))
 
 
-def _event(raw: dict[str, Any]) -> LineEvent | None:
+def _approval(r: dict[str, Any]) -> Approval:
+    return Approval(
+        r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ())), _needs_tap(r),
+        target=str(r.get("target") or ""), asked_by=str((r.get("origin") or {}).get("agentId") or ""), terminal_only=bool(r.get("operatorOnly")),
+    )
+
+
+def _event(raw: dict[str, Any], session: str) -> LineEvent | None:
     match raw.get("type"):
         case "block" if raw["block"]["kind"] in RELAYED_BLOCKS and raw["block"]["text"].strip():
             return Said(text=raw["block"]["text"], kind=raw["block"]["kind"])
         case "status":
             return Phase(raw["status"]["phase"])
         case "approval.open":
-            r = raw["request"]
-            return ApprovalOpened(Approval(r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ())), _needs_tap(r)))
+            return ApprovalOpened(_approval(raw["request"]))
         case "approval.closed":
             return ApprovalClosed(raw["requestId"], raw["status"])
         case "question.open":
             r = raw["request"]
-            return QuestionOpened(r["requestId"], tuple(_parse_question(q) for q in r.get("questions", ())))
+            questions = tuple(_parse_question(q) for q in r.get("questions", ()))
+            return QuestionOpened(_question_id(session, r["requestId"]), questions, terminal_only=bool(r.get("operatorOnly")))
         case "question.closed":
-            return QuestionClosed(raw["requestId"], raw["status"])
+            return QuestionClosed(_question_id(session, raw["requestId"]), raw["status"])
         case "event":
             return RunEvent(kind=raw["kind"], payload=dict(raw.get("payload") or {}))
         case "page":
@@ -315,9 +321,8 @@ class AttachLine:
     def __init__(self, target: Target, role: str = "pair", label: str = "panvoice", pancode: str = "pancode"):
         self.target = target
         self.role = role
-        self._base_args = ["session", "attach", target.session_id, "--role", role, "--label", label, "--json"]
+        self._args = ["session", "attach", target.session_id, "--role", role, "--label", label, "--json"]
         self._pancode = pancode
-        self._version = 2
         self._manifest = Manifest(commands=frozenset())
         self._proc: asyncio.subprocess.Process | None = None
         self._events: asyncio.Queue[LineEvent] = asyncio.Queue()
@@ -367,14 +372,15 @@ class AttachLine:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._send({"type": "control.handover", "targetLinkId": link_id, "grantId": grant}), _CONTROL_WAIT)
 
-    async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
+    async def _connect(self) -> dict[str, Any]:
+        """Start the attach and return the host's hello."""
         self._closed = False
         self._events = asyncio.Queue()
         self._replies = {name: deque() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply", "control.handover")}
         self._talks = {}
         self._control, self._control_seen = None, asyncio.Event()
         self._proc = await asyncio.create_subprocess_exec(
-            *command(self.target.host, args, self._pancode),
+            *command(self.target.host, self._args, self._pancode),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -390,21 +396,11 @@ class AttachLine:
             raise LineError(f"PanCode on {self.target.host or 'this machine'} did not answer in {_HELLO_TIMEOUT:.0f} seconds") from exc
 
     async def open(self) -> Manifest:
-        try:
-            hello = await self._spawn_and_hello([*self._base_args, "--protocol", "2"])
-        except LineError as exc:
-            if self._reader is not None:
-                await self._reader
-            if "--protocol" not in str(exc).lower():
-                raise
-            # Older pancode installs exit with a usage error on --protocol before sending hello.
-            hello = await self._spawn_and_hello(self._base_args)
-
-        self._version = int(hello.get("v", 1))
+        hello = await self._connect()
         self.role = hello["role"]
         self._manifest = _manifest_from_wire(hello)
         self.link_id = str(hello.get("linkId") or "")
-        if self.link_id and "control.view" in (hello.get("manifest") or {}).get("commands", ()):
+        if self.link_id and "control.view" in hello["manifest"]["commands"]:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._control_seen.wait(), _CONTROL_WAIT)
         return self.manifest
@@ -460,7 +456,8 @@ class AttachLine:
             {**({"options": list(a.options)} if a.options else {}), **({"text": a.text} if a.text else {})}
             for a in answers
         ]
-        return (await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers, **self._with_grant()}))["detail"]
+        asked = request_id.removeprefix(_question_id(self.target.session_id, ""))
+        return (await self._send({"type": "reply", "requestId": asked, "answers": wire_answers, **self._with_grant()}))["detail"]
 
     async def ack_page(self, page_id: str) -> None:
         self._require("page.ack")
@@ -482,7 +479,7 @@ class AttachLine:
             owner = next((link["linkId"] for link in (self._control or {}).get("links", ()) if link.get("isOwner")), "")
             with suppress(LineError):
                 await self.pass_control(owner)
-            self._proc.stdin.write((json.dumps({"v": self._version, "type": "bye"}) + "\n").encode())
+            self._proc.stdin.write((json.dumps({"v": _PROTOCOL, "type": "bye"}) + "\n").encode())
             await self._proc.stdin.drain()
             self._proc.stdin.close()
             await asyncio.wait_for(self._proc.wait(), 5)
@@ -493,7 +490,7 @@ class AttachLine:
     async def _write(self, cmd: dict[str, Any]) -> None:
         if self._closed or self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
             raise LineError("line is closed")
-        self._proc.stdin.write((json.dumps({"v": self._version, **cmd}) + "\n").encode())
+        self._proc.stdin.write((json.dumps({"v": _PROTOCOL, **cmd}) + "\n").encode())
         await self._proc.stdin.drain()
 
     async def _send(self, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -536,9 +533,11 @@ class AttachLine:
             async for line in self._proc.stdout:
                 raw = json.loads(line)
                 match raw.get("type"):
-                    case "hello":
-                        if not self._hello.done():
+                    case "hello" if not self._hello.done():
+                        if raw.get("v") == _PROTOCOL:
                             self._hello.set_result(raw)
+                        else:
+                            self._hello.set_exception(LineError("This session runs a PanCode older than 0.9.11. Upgrade PanCode there and open it again."))
                     case "role":
                         self.role = raw["role"]
                         self._manifest = _manifest_from_wire(raw)
@@ -561,7 +560,7 @@ class AttachLine:
                     case "error" if not self._hello.done():
                         self._hello.set_exception(LineError(raw["message"]))
                     case _:
-                        if (event := _event(raw)) is not None:
+                        if (event := _event(raw, self.target.session_id)) is not None:
                             if isinstance(event, Closed):
                                 closed_sent = True
                             self._events.put_nowait(event)
