@@ -8,6 +8,7 @@ and PANVOICE_TTS_ENGINE=kokoro forces the fallback.
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import closing, suppress
 from functools import cache
+from itertools import product
 from typing import Any
 import asyncio
 import io
@@ -56,7 +57,7 @@ _CACHE_MAX_CHARS = 40
 # those whose every fixed phrase, in all ten voices, whisper-v3-turbo heard right.
 _PHRASE_SEED = 5
 _CACHE_MAX_ENTRIES = 192
-_PREWARM_PHRASES = (*QUESTION_ACKS, *TASK_ACKS, "Sent.", "Approved.", "Denied.", "Stopped.", RESUMED, *map(greeting, AGENT_NAMES.values()))
+_FIXED_PHRASES = (*map(greeting, AGENT_NAMES.values()), *QUESTION_ACKS, *TASK_ACKS, "Sent.", "Stopped.", RESUMED)
 _PHRASE_CACHE: dict[tuple[str, str], bytes] = {}
 _SAMPLE_LINE = "All four tests pass, and nothing is waiting on you."
 
@@ -174,16 +175,11 @@ def _say(voice: str, text: str) -> bytes:
         return b"".join(_stream(voice, text, threading.Event()))
 
 
-@cache
-def _load(voice: str) -> None:
-    for phrase in _PREWARM_PHRASES:
-        _PHRASE_CACHE[voice, phrase] = trim_leading_silence(_say(voice, phrase), bytearray())[0]
-
-
-def warm(voice: str) -> bool:
-    """Load a Phonon voice and cache its fixed phrases; False when it cannot start."""
+def warm(voice: str, phrase: str = _FIXED_PHRASES[0]) -> bool:
+    """Load a Phonon voice by caching a phrase in it; False when it cannot start."""
     try:
-        _load(voice)
+        if (voice, phrase) not in _PHRASE_CACHE:
+            _PHRASE_CACHE[voice, phrase] = trim_leading_silence(_say(voice, phrase), bytearray())[0]
     except Exception as exc:
         logger.warning("Phonon voice {!r} failed to start ({}); speaking with Kokoro", voice, exc)
         return False
@@ -329,7 +325,7 @@ def _phonon_enabled() -> bool:
 
 
 def preload() -> None:
-    """Load the agents' voices and fixed phrases before serving, then the other voices behind it.
+    """Load the agents' voices before serving, then their fixed phrases and the other voices behind it.
 
     No call waits seconds for its voice, and a voice picked in the PWA is already loaded.
     """
@@ -340,9 +336,9 @@ def preload() -> None:
         warm(voice)
 
     def rest() -> None:  # not a daemon thread: Phonon aborts the process when the interpreter exits under it
-        for voice in VOICES:
-            if voice not in mine and threading.main_thread().is_alive():
-                warm(voice)
+        for voice, phrase in [*product(mine, _FIXED_PHRASES), *((voice, _FIXED_PHRASES[0]) for voice in VOICES)]:
+            if not (threading.main_thread().is_alive() and warm(voice, phrase)):
+                return
 
     threading.Thread(target=rest, name="voice-preload").start()
 

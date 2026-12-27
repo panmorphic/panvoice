@@ -107,12 +107,11 @@ export function normalizeEvent(raw) {
   return ev;
 }
 
-const RETRY_MS = 1000;
-const RETRY_MAX_MS = 15000;
+const RETRY_MS = 2000;
 const SILENCE_MS = 50000;
 
 export function connectEvents({ onEvent, onStatus }) {
-  let es, timer, silence, retry = RETRY_MS;
+  let es, timer, silence;
   // The daemon sends something at least every 20 seconds, so a quiet stream is a dead one.
   const alive = () => {
     clearTimeout(silence);
@@ -122,17 +121,13 @@ export function connectEvents({ onEvent, onStatus }) {
     es.close();
     clearTimeout(silence);
     onStatus?.("error");
-    timer = setTimeout(open, retry);
-    retry = Math.min(retry * 2, RETRY_MAX_MS);
+    timer = setTimeout(open, RETRY_MS);
   };
   const open = () => {
     onStatus?.("connecting");
     es = new EventSource("/api/events");
     alive();
-    es.onopen = () => {
-      retry = RETRY_MS;
-      onStatus?.("open");
-    };
+    es.onopen = () => onStatus?.("open");
     // EventSource gives up for good on an error status, such as the 502 Tailscale answers while the daemon restarts.
     es.onerror = () => (es.readyState === EventSource.CLOSED ? again() : onStatus?.("connecting"));
     es.onmessage = (msg) => {
