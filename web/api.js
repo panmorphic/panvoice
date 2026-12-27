@@ -62,10 +62,10 @@ export const decideApproval = (requestId, allow) =>
   requestJson(`/api/approvals/${encodeURIComponent(requestId)}`, { method: "POST", body: { allow: Boolean(allow) } });
 export const replyQuestion = (requestId, answers) =>
   requestJson(`/api/questions/${encodeURIComponent(requestId)}`, { method: "POST", body: { answers } });
-export const postOffer = ({ sdp, type, pc_id, session, host }) =>
+export const postOffer = ({ sdp, type, session, host, resumed }) =>
   requestJson("/api/offer", {
     method: "POST",
-    body: { sdp, type, ...(pc_id && { pc_id }), ...(session && { session }), ...(host && { host }) },
+    body: { sdp, type, session, resumed, ...(host && { host }) },
   });
 export const patchOffer = (pcId, candidates) =>
   requestJson("/api/offer", { method: "PATCH", body: { pc_id: pcId, candidates } });
@@ -101,31 +101,45 @@ export function normalizeEvent(raw) {
     ev.voice_approvable = Boolean(ev.voice_approvable);
   } else if (ev.type === "question") {
     ev.questions = Array.isArray(ev.questions) ? ev.questions : [];
-  } else if (ev.type === "watched" || ev.type === "manifest") {
-    ev.commands = Array.isArray(ev.commands) ? ev.commands : [];
   } else if (ev.type === "closed") {
     ev.reason = ev.reason || "line closed";
   }
   return ev;
 }
 
+const RETRY_MS = 2000;
+const SILENCE_MS = 50000;
+
 export function connectEvents({ onEvent, onStatus }) {
-  if (typeof EventSource === "undefined") {
+  let es, timer, silence;
+  // The daemon sends something at least every 20 seconds, so a quiet stream is a dead one.
+  const alive = () => {
+    clearTimeout(silence);
+    silence = setTimeout(again, SILENCE_MS);
+  };
+  const again = () => {
+    es.close();
+    clearTimeout(silence);
     onStatus?.("error");
-    return () => {};
-  }
-  onStatus?.("connecting");
-  const es = new EventSource("/api/events");
-  es.onopen = () => onStatus?.("open");
-  es.onerror = () => onStatus?.(es.readyState === EventSource.CLOSED ? "error" : "connecting");
-  es.onmessage = (msg) => {
-    if (!msg.data) return;
-    try {
+    timer = setTimeout(open, RETRY_MS);
+  };
+  const open = () => {
+    onStatus?.("connecting");
+    es = new EventSource("/api/events");
+    alive();
+    es.onopen = () => onStatus?.("open");
+    // EventSource gives up for good on an error status, such as the 502 Tailscale answers while the daemon restarts.
+    es.onerror = () => (es.readyState === EventSource.CLOSED ? again() : onStatus?.("connecting"));
+    es.onmessage = (msg) => {
+      alive();
       const ev = normalizeEvent(JSON.parse(msg.data));
       if (ev) onEvent?.(ev);
-    } catch {
-      // Ignore non-JSON keepalive frames.
-    }
+    };
   };
-  return () => es.close();
+  open();
+  return () => {
+    clearTimeout(timer);
+    clearTimeout(silence);
+    es.close();
+  };
 }

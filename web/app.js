@@ -162,7 +162,10 @@ function applyAgentCatalog(data) {
   for (const item of entries) {
     if (!item?.id) continue;
     if (item.mode === "start") state.acpAgents.set(item.id, item.name || item.id);
-    else if ((item.mode === "host" || item.mode === "join") && item.call_name) state.attachCallName = item.call_name;
+    else if (item.call_name) {
+      state.attachCallName = item.call_name;
+      state.acpAgents.set(item.id, item.call_name); // one that PanVoice started can be ended from here
+    }
   }
   renderCall();
   renderActiveView();
@@ -412,38 +415,23 @@ function callableSessions() {
     });
 }
 
-function defaultCallableTarget() {
-  const first = callableSessions()[0];
-  return first ? { session: first.id, host: first.host, label: first.label } : null;
-}
-
-function syncIdleCallTarget() {
-  if (callController.isActive()) return;
-  const current = state.call?.target?.session || null;
-  if (isCallable(current)) return;
-  const fallback = defaultCallableTarget();
-  if (fallback) callController.setTarget(fallback);
-  else if (current) callController.setTarget({ session: null, host: null, label: "No callable session" });
+// A session the operator named stays the target even while it can't be called: a call never lands on another agent.
+function syncCallTarget() {
+  if (callController.isActive() || state.route.view !== "call") return;
+  const last = state.call?.target?.session;
+  const id = state.route.session || (isCallable(last) ? last : callableSessions()[0]?.id) || null;
+  callController.setTarget({ session: id, host: resolveHost(id) });
 }
 
 function renderTargetSelect() {
+  const target = state.call?.target?.session || "";
   const list = callableSessions();
-  const activeSession = state.call?.target?.session || "";
-  if (list.length === 0) {
-    dom.callTargetSelect.innerHTML = `<option value="">No callable session</option>`;
-    dom.callTargetSelect.value = "";
-    dom.callTargetSelect.disabled = true;
-    return;
-  }
-  const options = list.map(
-    (item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.label)}${escapeHtml(item.displayHost ? ` (${item.displayHost})` : "")}</option>`
-  );
-  if (activeSession && !list.some((item) => item.id === activeSession)) {
-    options.push(`<option value="${escapeHtml(activeSession)}">${escapeHtml(sessionLabel(activeSession))}</option>`);
-  }
-  dom.callTargetSelect.innerHTML = options.join("");
-  dom.callTargetSelect.value = isCallable(activeSession) ? activeSession : list[0].id;
-  dom.callTargetSelect.disabled = callController.isActive();
+  if (!list.some((item) => item.id === target)) list.unshift({ id: target, label: target ? sessionLabel(target) : "No callable session" });
+  dom.callTargetSelect.innerHTML = list
+    .map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.label)}${escapeHtml(item.displayHost ? ` (${item.displayHost})` : "")}</option>`)
+    .join("");
+  dom.callTargetSelect.value = target;
+  dom.callTargetSelect.disabled = callController.isActive() || list.length < 2;
 }
 
 function renderApprovalBadges() {
@@ -486,7 +474,6 @@ function renderCall() {
   dom.callSubtitle.dataset.state = panos && !c.muted ? panos.state : "";
 
   if (c.state === "idle") {
-    const anyWatched = [...state.meta.values()].some((m) => m.watched);
     dom.heroCallIcon.innerHTML = ICON_PHONE;
     dom.heroCallLabel.textContent = "Call";
     dom.heroCallTimer.hidden = true;
@@ -494,8 +481,8 @@ function renderCall() {
     dom.heroCallBtn.setAttribute("aria-label", targetCallable ? `Call ${label}` : "No callable session");
     dom.callSubtitle.textContent = targetCallable
       ? `Tap Call to talk to ${agentName(targetSession)}. On the call, say “help” anytime.`
-      : anyWatched
-        ? "Watched session is uncallable. Type /attach pair in that terminal to reconnect."
+      : targetSession
+        ? state.meta.get(targetSession)?.watchBusy ? "Reaching this session…" : state.meta.get(targetSession)?.watchError || "This session can't be called now. Type /attach pair in its terminal, or pick another above."
         : "No callable session. Type /attach pair in a PanCode terminal, or start an agent session in Inbox.";
     dom.callControls.hidden = true;
   } else {
@@ -513,7 +500,7 @@ function renderCall() {
       dom.heroCallTimer.hidden = false;
       dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
       const busy = { thinking: "is thinking", speaking: "is speaking" }[panos?.state];
-      dom.callSubtitle.textContent = c.reconnecting ? "Connection lost. Waiting for the network…" : c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
+      dom.callSubtitle.textContent = c.reconnecting ? "Connection lost. Calling again…" : c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
     }
   }
 
@@ -526,10 +513,14 @@ function renderCall() {
   dom.callThreadLink.hidden = !targetSession;
 }
 
+const tierPill = (voice, elsewhere) =>
+  `<span class="tier-pill ${voice ? "tier-pill-voice" : "tier-pill-tap"}">${elsewhere ? "In the terminal" : voice ? "Voice ok" : "Tap only"}</span>`;
+
 // The call screen's open card. Its taps go to the call itself, so a card that needs a tap is decided in the call.
 function callCardHtml(card) {
   const id = escapeHtml(card.id);
-  const pill = card.voice ? `<span class="tier-pill tier-pill-voice">Voice ok</span>` : `<span class="tier-pill tier-pill-tap">Tap only</span>`;
+  const pill = tierPill(card.voice, !card.tap);
+  const about = `${card.target ? `<pre class="approval-target">${escapeHtml(card.target)}</pre>` : ""}${card.by ? `<div class="approval-meta">Asked by ${escapeHtml(card.by)}</div>` : ""}`;
   const actions =
     card.kind === "approval"
       ? card.tap
@@ -539,12 +530,13 @@ function callCardHtml(card) {
   return `<article class="card approval-card">
     <div class="approval-top"><span class="tool-badge">${escapeHtml(card.title)}</span>${pill}</div>
     <p class="approval-reason">${escapeHtml(card.text)}</p>
+    ${about}
     ${actions ? `<div class="approval-actions">${actions}</div>` : ""}
   </article>`;
 }
 
 function questionCardHtml(qEvent) {
-  const busy = state.replying.has(qEvent.request_id);
+  const busy = qEvent.terminal_only || state.replying.has(qEvent.request_id);
   const dis = busy ? "disabled" : "";
   const id = escapeHtml(qEvent.request_id);
   const questions = Array.isArray(qEvent.questions) ? qEvent.questions : [];
@@ -568,7 +560,7 @@ function questionCardHtml(qEvent) {
           </form>`
         : "";
     return `<article class="card approval-card" data-question-id="${id}">
-      <div class="approval-top"><span class="tool-badge">Question</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+      <div class="approval-top"><span class="tool-badge">Question</span>${tierPill(!qEvent.terminal_only, qEvent.terminal_only)}</div>
       <p class="approval-reason">${escapeHtml(q.question || "Question")}</p>
       ${optButtons}${metaHtml}${freeForm}
     </article>`;
@@ -589,13 +581,13 @@ function questionCardHtml(qEvent) {
     .join("");
 
   return `<article class="card approval-card" data-question-id="${id}">
-    <div class="approval-top"><span class="tool-badge">Questions (${questions.length})</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+    <div class="approval-top"><span class="tool-badge">Questions (${questions.length})</span>${tierPill(!qEvent.terminal_only, qEvent.terminal_only)}</div>
     <form class="stack" data-question-form="${id}">${fields}${metaHtml}<div class="approval-actions"><button type="submit" class="btn-approve" ${dis}>Send all answers</button></div></form>
   </article>`;
 }
 
 function approvalCardHtml(a) {
-  const dis = state.deciding.has(a.request_id) ? "disabled" : "";
+  const dis = a.terminal_only || state.deciding.has(a.request_id) ? "disabled" : "";
   const id = escapeHtml(a.request_id);
   const consequences = a.consequence?.length
     ? `<ul class="consequence-list">${a.consequence.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>`
@@ -604,12 +596,14 @@ function approvalCardHtml(a) {
     <article class="card approval-card" data-request-id="${id}">
       <div class="approval-top">
         <span class="tool-badge">${escapeHtml(a.tool)}</span>
-        <span class="tier-pill ${a.voice_approvable ? "tier-pill-voice" : "tier-pill-tap"}">${a.voice_approvable ? "Voice ok" : "Tap only"}</span>
+        ${tierPill(a.voice_approvable, a.terminal_only)}
       </div>
       <p class="approval-reason">${escapeHtml(a.reason || "Action requires approval.")}</p>
+      ${a.target ? `<pre class="approval-target">${escapeHtml(a.target)}</pre>` : ""}
       ${consequences}
       <div class="approval-meta">
         <span>${escapeHtml(sessionLabel(a.session))}</span>
+        ${a.asked_by ? `<span>· ${escapeHtml(a.asked_by)}</span>` : ""}
         ${a.action_class ? `<span>· ${escapeHtml(a.action_class)}</span>` : ""}
       </div>
       <div class="approval-actions">
@@ -630,8 +624,8 @@ function feedSummary(ev) {
     case "question_closed": return `Question ${ev.status}`;
     case "run_event": return ev.summary || ev.kind;
     case "page": return ev.text;
-    case "watched": return `Connected as ${ev.role || "pair"}`;
-    case "manifest": return `Role updated: ${ev.role || ""}`;
+    case "watched": return "Connected";
+    case "manifest": return ev.notice ? "Someone else has control" : "Your phone has control";
     case "closed": return `Line closed: ${ev.reason}`;
     default: return "";
   }
@@ -779,13 +773,7 @@ function applyRoute({ refresh = true } = {}) {
     tab.setAttribute("aria-current", tab.dataset.tab === route.view ? "page" : "false");
   }
 
-  if (route.view === "call" && !callController.isActive()) {
-    callController.setTarget(
-      route.session
-        ? { session: route.session, host: resolveHost(route.session), label: sessionLabel(route.session) }
-        : defaultCallableTarget() || { session: null, host: null, label: "No callable session" }
-    );
-  }
+  syncCallTarget();
 
   const visible = document.visibilityState === "visible";
   if (route.view === "inbox") {
@@ -794,7 +782,6 @@ function applyRoute({ refresh = true } = {}) {
   } else if (route.view === "thread") {
     getMeta(route.session).sendError = "";
     renderThread();
-    if (visible && !isWatching(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
   } else if (route.view === "settings") {
     settingsView.render();
     if (refresh && visible) refreshSessions();
@@ -803,6 +790,7 @@ function applyRoute({ refresh = true } = {}) {
   } else {
     renderCall();
   }
+  if (route.session && visible && !isWatching(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
 }
 
 function handleEvent(ev) {
@@ -862,7 +850,7 @@ function handleEvent(ev) {
     });
   }
 
-  syncIdleCallTarget();
+  syncCallTarget();
   renderApprovalBadges();
   renderActiveView({ session: ev.session, includeCall: true });
 }
@@ -888,7 +876,7 @@ async function refreshSessions() {
     } finally {
       sessionsInFlight = null;
     }
-    syncIdleCallTarget();
+    syncCallTarget();
     renderCall();
     renderActiveView();
   })();
@@ -917,7 +905,7 @@ async function handleWatch(sessionId, host = null, { silent = false } = {}) {
     } finally {
       m.watchBusy = false;
       m.watchPromise = null;
-      syncIdleCallTarget();
+      syncCallTarget();
       renderCall();
       renderActiveView();
     }
@@ -1039,11 +1027,8 @@ async function handleSendThread(event) {
 // Event wiring
 dom.heroCallBtn.addEventListener("click", () => {
   if (callController.isActive()) return callController.hangup();
-  const sid = dom.callTargetSelect.value || state.call?.target?.session || null;
-  if (!isCallable(sid)) return;
-  const host = sid === state.route.session ? resolveHost(sid) : sessionHost(findSession(sid));
   // Start synchronously inside tap for iOS AudioContext + getUserMedia.
-  callController.start({ session: sid, host, label: sessionLabel(sid) });
+  if (isCallable(state.call.target.session)) callController.start();
 });
 
 dom.muteBtn.addEventListener("click", () => callController.toggleMute());
@@ -1055,9 +1040,7 @@ dom.callTargetSelect.addEventListener("change", () => {
   if (callController.isActive()) return;
   const sid = dom.callTargetSelect.value || null;
   if (!sid) return;
-  const host = sessionHost(findSession(sid));
-  callController.setTarget({ session: sid, host, label: sessionLabel(sid) });
-  navigate("call", sid, host);
+  navigate("call", sid, sessionHost(findSession(sid)));
 });
 
 dom.callThreadLink.addEventListener("click", () => {
@@ -1117,9 +1100,7 @@ document.addEventListener("click", (event) => {
   } else if (d.replySession) {
     navigate("thread", d.replySession, d.host || null);
   } else if (d.callSession) {
-    const host = d.host || null;
-    if (isCallable(d.callSession)) navigate("call", d.callSession, host);
-    else handleWatch(d.callSession, host).then((ok) => ok && navigate("call", d.callSession, host));
+    navigate("call", d.callSession, d.host || null);
   } else if (d.endSession) {
     // Only a session PanVoice started can be ended from here; its history stays resumable.
     if (!window.confirm(`End ${sessionLabel(d.endSession)}? You can resume it later from its project's history.`)) return;
@@ -1197,12 +1178,7 @@ function ensureStartSession() {
     },
     async onStart(target) {
       await refreshSessions();
-      if (target?.agent === "pancode") {
-        showToast(`Started PanCode session ${String(target.session_id || "").slice(0, 8)} — open in Live sessions`);
-        dom.sessionsList.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-        return;
-      }
-      if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
+      if (await handleWatch(target.session_id, null, { silent: true })) navigate("call", target.session_id);
     },
   });
 }
@@ -1236,6 +1212,7 @@ function startLive({ refresh = true } = {}) {
   const wasLive = closeEvents !== null;
   ensureStartSession();
   if (!closeEvents) {
+    let dropped = false;
     closeEvents = connectEvents({
       onEvent: handleEvent,
       onStatus(status) {
@@ -1247,7 +1224,9 @@ function startLive({ refresh = true } = {}) {
           state.replying.clear();
           renderApprovalBadges();
           renderActiveView({ includeCall: true });
-        }
+          if (dropped) refreshSessions();
+          dropped = false;
+        } else if (status === "error") dropped = true;
         renderSseStatus();
       },
     });
@@ -1256,7 +1235,7 @@ function startLive({ refresh = true } = {}) {
   if (refresh && !wasLive) {
     refreshSessions();
     if (state.route.view === "settings") loadVoices();
-    else if (state.route.view === "thread" && !isWatching(state.route.session)) {
+    else if (state.route.session && !isWatching(state.route.session)) {
       handleWatch(state.route.session, resolveHost(state.route.session), { silent: true });
     }
   }

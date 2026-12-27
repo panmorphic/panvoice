@@ -56,15 +56,6 @@ export function renderStartSession(container, options) {
   let choiceSeq = 0;
   let adapters = [];
   let projectsLoaded = false;
-  let pendingRequestId = "";
-
-  const makeRequestId = () =>
-    typeof crypto?.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `pv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const resetRequestId = () => {
-    pendingRequestId = "";
-  };
 
   container.innerHTML = `
     <form class="card" data-acp-start-form>
@@ -183,7 +174,6 @@ export function renderStartSession(container, options) {
 
   async function syncAgentMode(seq) {
     const adapter = selectedAdapter();
-    resetRequestId();
     setBanner(errorEl, "");
     if (!adapter) {
       joinPanel.hidden = projectBar.hidden = resumeBar.hidden = submitBtn.hidden = true;
@@ -243,12 +233,10 @@ export function renderStartSession(container, options) {
   agentSelect.addEventListener("change", () => syncAgentMode(++choiceSeq));
   projectSelect.addEventListener("change", () => {
     const seq = ++choiceSeq;
-    resetRequestId();
     setBanner(errorEl, "");
     syncSubmit();
     loadHistory(seq);
   });
-  resumeSelect.addEventListener("change", resetRequestId);
   refreshBtn.addEventListener("click", loadChoices);
   showLiveBtn.addEventListener("click", () => onShowLive?.());
 
@@ -259,17 +247,14 @@ export function renderStartSession(container, options) {
     setBanner(errorEl, "");
     submitBtn.disabled = true;
     submitBtn.textContent = "Starting…";
-    if (!pendingRequestId) pendingRequestId = makeRequestId();
     try {
       const body = {
         agent: adapter.id,
         cwd: projectSelect.value,
         ...(resumeSelect.value && { resume: resumeSelect.value }),
-        ...(adapter.mode === "host" && { request_id: pendingRequestId }),
       };
       const target = await requestJson("/api/agents/sessions", { method: "POST", body });
-      resetRequestId();
-      if (!destroyed) notifyStart?.(target);
+        if (!destroyed) notifyStart?.(target);
     } catch (err) {
       if (!destroyed) setBanner(errorEl, err.message || "Failed to start session.");
     } finally {

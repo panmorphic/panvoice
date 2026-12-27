@@ -50,7 +50,7 @@ async def _sessions(hosts: list[str | None]) -> int:
             print(f"{host or 'local'}: {result}", file=sys.stderr)
             continue
         for s in result:
-            print(f"{s['id']}  {s['host']:<10} {s['surface']:<5} {s['model'] or '-':<18} {s['cwd']}")
+            print(f"{s['id']}  {s['host']:<10} {s['surface']:<5} {s.get('model') or '-':<18} {s['cwd']}")
     return 0
 
 
@@ -225,7 +225,7 @@ def main() -> int:
 
         # Before the voices: their threads read the environment, and changing it under them can crash the process.
         os.environ["PANVOICE_URL"] = f"http://127.0.0.1:{args.port}"  # where ACP agents' speak tool posts
-        tts.preload()  # the port opens only once the call voice and its fixed phrases are ready
+        tts.preload()  # the port opens only once the agents' voices are loaded
         services.preload()  # and the in-process speech model, when it is the engine
 
         uvicorn.run(create_app(), host=args.host, port=args.port, timeout_graceful_shutdown=3)

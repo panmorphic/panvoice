@@ -1,10 +1,11 @@
-"""Pipecat 1.18 voice pipeline runner for a single SmallWebRTC call."""
+"""Pipecat voice pipeline runner for a single SmallWebRTC call."""
 
 import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 import gc
 import ipaddress
+import time
 
 from aioice import ice as aioice_ice
 from aiortc import rtcrtpreceiver
@@ -20,7 +21,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
-from panvoice.line import Line, Manifest
+from panvoice.line import Line
 from panvoice.voice.bridge import CardPlayed, LineBridge
 from panvoice.voice.latency import TurnLatencyObserver
 from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, create_stt
@@ -68,7 +69,7 @@ def _host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
 
 aioice_ice.get_host_addresses = _host_addresses
 
-# aiortc holds three 20 ms packets of incoming audio back for reordering (rtcrtpreceiver.py:305), so the
+# aiortc holds three 20 ms packets of incoming audio back for reordering, so the
 # end of every utterance reaches VAD 60 ms late. The call only listens, so releasing each packet once its
 # successor is complete keeps reordering safety for one packet and gives back 40 ms per turn.
 _JitterBuffer = rtcrtpreceiver.JitterBuffer
@@ -78,15 +79,19 @@ rtcrtpreceiver.JitterBuffer = lambda capacity, prefetch=0, is_video=False: _Jitt
 async def run_call(
     connection: SmallWebRTCConnection,
     line: Line,
-    manifest: Manifest,
     pages: Sequence[tuple[str, str]],
     on_heard: Callable[[str], None],
+    missed: list[str],
+    resumed: bool = False,
 ) -> None:
     """Run one voice call on an opened line over SmallWebRTC until the peer disconnects; the caller closes the line.
 
-    Pages are spoken first, and on_heard gets each page id once its speech played out.
+    Pages are spoken first, and on_heard gets each page id once its speech played out. A resumed call is one the phone
+    dialled again after its connection dropped: it starts with what the session's last call left in missed, and a call that
+    drops leaves there what the phone did not hear.
     """
-    bridge = LineBridge(line, manifest, pages, on_heard)
+    bridge = LineBridge(line, pages, on_heard, tuple(missed) if resumed else None)
+    missed.clear()
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(
@@ -134,7 +139,7 @@ async def run_call(
         enable_rtvi=False,  # the phone speaks this call's own small protocol, not RTVI
     )
 
-    connected = asyncio.Event()
+    connected, hung_up = asyncio.Event(), asyncio.Event()
 
     @transport.event_handler("on_client_connected")
     async def _on_client_connected(_transport, _client) -> None:
@@ -147,6 +152,7 @@ async def run_call(
         match message:
             case {"type": "hangup"}:
                 logger.info("Voice peer hung up (pc_id={})", connection.pc_id)
+                hung_up.set()
                 await worker.cancel()
             case {"type": "tap"}:
                 await bridge.tap(message)
@@ -184,6 +190,8 @@ async def run_call(
     try:
         await runner.run()
     finally:
+        if not hung_up.is_set():
+            missed[:] = bridge.unheard(connection._last_received_time or time.time())  # the phone pings every second
         watchdog.cancel()
         with suppress(asyncio.CancelledError):
             await watchdog

@@ -56,6 +56,9 @@ class Approval:
     reason: str
     consequence: tuple[str, ...] = ()
     needs_tap: bool = False  # the line cannot tell what a yes would allow, whatever the class says
+    target: str = ""  # what it would act on, for the screen: the command or the file, when the reason does not name it
+    asked_by: str = ""  # the worker that asks, when it is not the session's own agent
+    terminal_only: bool = False  # the agent takes the answer from its own terminal alone
 
 
 def voice_approvable(approval: Approval) -> bool:
@@ -117,12 +120,21 @@ class ApprovalClosed:
 class QuestionOpened:
     request_id: str
     questions: tuple[Question, ...]
+    terminal_only: bool = False  # as on an Approval
 
 
 @dataclass(frozen=True)
 class QuestionClosed:
     request_id: str
     status: str  # answered, cancelled or expired
+
+
+def spoken_agent(agent_id: str) -> str:
+    """A worker's id as a sentence begins with it: "verifier" or "build_runner" is "The verifier"; "Claude Code" stays."""
+    name = " ".join(re.split(r"[-_\s]+", agent_id)).strip()
+    if name and name == name.lower() and not name[-1].isdigit():
+        name = f"the {name}"
+    return name[:1].upper() + name[1:] if name else "A worker"
 
 
 @dataclass(frozen=True)
@@ -134,11 +146,7 @@ class RunEvent:
 
     def summary(self) -> str:
         """One short sentence for a notification or for speech."""
-        # An id such as "verifier" or "build_runner" reads as "The verifier"; a proper name such as "Claude Code" stays.
-        name = " ".join(re.split(r"[-_\s]+", str(self.payload.get("agentId") or ""))).strip()
-        if name and name == name.lower() and not name[-1].isdigit():
-            name = f"the {name}"
-        agent = name[:1].upper() + name[1:] if name else "A worker"
+        agent = spoken_agent(str(self.payload.get("agentId") or ""))
         if self.kind == "run.completed":
             outcome = str(self.payload.get("outcome") or "").strip()
             return f"{agent} finished with {outcome}." if outcome and outcome != "succeeded" else f"{agent} finished."
@@ -251,6 +259,9 @@ class Talk:
 
 class Line(Protocol):
     target: Target
+
+    @property
+    def manifest(self) -> Manifest: ...  # what the line takes now, once open
 
     async def open(self) -> Manifest: ...
     async def say(self, text: str) -> str: ...  # an instruction; returns the agent's ack, the answer arrives as Said

@@ -109,6 +109,7 @@ async def test_a_call_borrows_the_watched_lines_control_and_returns_it(terminal,
         async with hub.calling((None, "s1"), call):
             await _until(lambda: "decide" in call.manifest.commands)
             assert terminal.state["holder"] == call.link_id
+            assert hub.watched_info()[(None, "s1")]["notice"] == ""  # the watch line lent its control to a call of ours
             # A tap in the inbox still works: it goes out on the line that holds control.
             await _until(lambda: "r1" in hub._approvals)
             assert await hub.decide("r1", True) == "answered"
@@ -125,7 +126,8 @@ async def test_a_call_borrows_the_watched_lines_control_and_returns_it(terminal,
 @pytest.mark.asyncio
 async def test_a_call_says_who_has_control_and_never_asks_for_a_yes_it_cannot_give(terminal):
     line = _line()
-    bridge = LineBridge(line, await line.open())
+    await line.open()
+    bridge = LineBridge(line)
     said: list[str] = []
     screens: list[dict] = []
 

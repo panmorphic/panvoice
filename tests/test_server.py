@@ -43,19 +43,27 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
         await asyncio.sleep(0.02)
 
     try:
-        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0) as client:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0, headers={"Host": "box.tail1.ts.net"}) as client:
             assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "mallory@example.com"})).status_code == 403
             assert (await client.get("/api/push/key")).status_code == 403
             allowed = await client.get("/api/push/key", headers={"Tailscale-User-Login": "alice@example.com"})
             assert allowed.status_code == 200 and allowed.json()["publicKey"]
 
-            client.headers["Tailscale-User-Login"] = "alice@example.com"
+            # The daemon trusts the login only with the name Tailscale serves, and the API only from its own pages.
+            alice = {"Tailscale-User-Login": "alice@example.com"}
+            for spoofed in ({"Host": "evil.example"}, {"Host": f"127.0.0.1:{port}"}, {"Host": "evil.ts.net.example"}, {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+                assert (await client.get("/api/push/key", headers={**alice, **spoofed})).status_code == 403
+            home = await client.get("/", headers={**alice, "Sec-Fetch-Site": "cross-site"})
+            assert home.status_code == 200 and "frame-ancestors 'none'" in home.headers["content-security-policy"]
+
+            client.headers.update(alice)
             assert (await client.post("/api/offer", json={"sdp": "v=0", "type": "offer"})).status_code == 422
             sub = await client.post("/api/push/subscribe", json={"subscription": {"endpoint": "https://push.example/sub1", "keys": {"p256dh": "k", "auth": "a"}}})
             assert sub.status_code == 200 and sub.json() == {"ok": True}
 
+            assert (await client.get("/api/sessions")).status_code == 200
             body = (await client.post("/api/watch", json={"session": "s1"})).json()
-            assert body == {"session": "s1", "host": None, "role": "pair", "commands": ["ask", "brief", "decide", "interrupt", "reply", "say", "talk"], "notice": ""}
+            assert body == {"session": "s1", "host": None, "notice": ""}
 
             watched_file = state_dir / "watched.json"
             assert stat.S_IMODE(os.stat(watched_file).st_mode) == 0o600
@@ -68,6 +76,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
 
             assert [p["kind"] for p in pushed] == ["approval", "question", "run.completed", "run.failed"]
             assert pushed[2]["quiet"] is True and pushed[3]["quiet"] is True
+            assert {p["project"] for p in pushed} == {"shop"}
 
             received, typed = [], None
             async with client.stream("GET", "/api/events") as stream:
@@ -87,10 +96,10 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             assert (ev["type"], ev["session"], ev["request_id"], ev["tool"], ev["action_class"], ev["voice_approvable"]) == (
                 "approval", "s1", "r1", "bash", "git_destructive", False,
             )
-            assert (received[1]["type"], received[1]["request_id"]) == ("question", "q1")
+            assert (received[1]["type"], received[1]["request_id"]) == ("question", "s1:q1")
 
             assert (await client.post("/api/approvals/r1", json={"allow": True})).json() == {"detail": "answered"}
-            assert (await client.post("/api/questions/q1", json={"answers": [{"options": ["main"], "text": ""}]})).json() == {"detail": "answered"}
+            assert (await client.post("/api/questions/s1:q1", json={"answers": [{"options": ["main"], "text": ""}]})).json() == {"detail": "answered"}
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("100.64.0.9", 50000)), base_url="http://test") as rc:
             assert (await rc.get("/api/push/key")).status_code == 403
@@ -106,7 +115,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
     async with app2.router.lifespan_context(app2):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app2, client=("127.0.0.1", 50000)),
-            base_url="http://127.0.0.1",
+            base_url="http://box.tail1.ts.net",
             headers={"Tailscale-User-Login": "alice@example.com"},
         ) as client:
             await asyncio.sleep(0.35)
@@ -151,7 +160,7 @@ async def test_identity_rules_and_dev_bypass(monkeypatch, tmp_path, caplog):
 
             monkeypatch.delenv("PANVOICE_DEV", raising=False)
             monkeypatch.setenv("PANVOICE_ALLOW", "alice@example.com")
-            async with httpx.AsyncClient(transport=loopback, base_url="http://127.0.0.1") as client:
+            async with httpx.AsyncClient(transport=loopback, base_url="http://box.tail1.ts.net") as client:
                 assert (await client.get("/api/push/key")).status_code == 403
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "alice@example.com"})).status_code == 200
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "bob@example.com"})).status_code == 403
@@ -210,7 +219,7 @@ async def test_pages_push_by_urgency_ack_and_no_double_push_after_restart(monkey
     pushed.clear()
     hub = WatchHub(PushService(state_dir=tmp_path / "live"))
     monkeypatch.setattr(hub._push, "notify", notify)
-    hub.live_calls[(None, "s1")] += 1
+    hub._call_lines[(None, "s1")] = None
     await hub.watch("s1")
     for _ in range(60):
         if len(acks.read_text().split()) == 9:

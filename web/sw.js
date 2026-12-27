@@ -1,4 +1,4 @@
-const CACHE_NAME = "panvoice-shell-v7";
+const CACHE_NAME = "panvoice-shell-v8";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -47,6 +47,8 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+const WHOLE_BODY = 160; // about what Android shows of an opened notification
+
 self.addEventListener("push", (event) => {
   let raw = {};
   if (event.data) {
@@ -73,7 +75,7 @@ self.addEventListener("push", (event) => {
   // A page buzzes unless low, and a high one stays on the lock screen until handled.
   const isPage = kind === "page";
 
-  const actions = [
+  let actions = [
     { action: "call", title: "Call" },
     { action: "reply", title: "Reply" },
   ];
@@ -95,13 +97,15 @@ self.addEventListener("push", (event) => {
     tag = data.run_id ? `run-${data.run_id}` : `run-${data.session || "update"}`;
   } else {
     title = data.tool ? `Approve ${data.tool}?` : "Approval needed";
-    body = data.reason || "Open PanVoice to respond.";
     tag = data.request_id ? `approval-${data.request_id}` : "panvoice-alert";
-    if (data.request_id) actions.push({ action: "approve", title: "Approve" });
+    body = [data.reason || "Open PanVoice to respond.", raw.target].filter(Boolean).join("\n");
+    // Chrome shows two actions. Approve is one of them when the notification can show all of what it would allow.
+    const whole = body.length <= WHOLE_BODY && !/more characters/.test(raw.target || "");
+    if (data.request_id && whole && !raw.terminal_only) actions = [{ action: "approve", title: "Approve" }, { action: "call", title: "Call" }];
   }
 
   event.waitUntil(
-    self.registration.showNotification(title, {
+    self.registration.showNotification(raw.project ? `${title} · ${raw.project}` : title, {
       body,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",

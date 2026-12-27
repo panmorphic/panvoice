@@ -1,11 +1,13 @@
 """An agent can speak in the same step it asks for approval. What it says then waits for the answer."""
 
 import asyncio
+import time
 
 import pytest
 
 from panvoice import acp
-from panvoice.line import Approval, ApprovalClosed, ApprovalOpened, LineError, Manifest, Phase, Said
+from panvoice.line import Approval, ApprovalClosed, LineError, Manifest, Phase, Said
+from panvoice.voice.bridge import LineBridge
 from test_approvals import _Call, _card, call  # noqa: F401
 
 DONE = Said("I added the function.", "response")
@@ -53,6 +55,15 @@ async def test_it_is_dropped_when_the_card_is_denied(call, by):  # noqa: F811
 
 
 @pytest.mark.asyncio
+async def test_a_plan_written_before_the_card_is_not_read_out_after_a_no(call):  # noqa: F811
+    await _asked(call)
+    await call.opens(Said("I will download it now.", "screen"), _card("a", "Fetch the page."))
+    await call.bridge.tap({"id": "a", "allow": False})
+    await call.opens(ApprovalClosed("a", "denied"), Phase("idle"))
+    assert call.said[-1] == "Denied: fetch the page."
+
+
+@pytest.mark.asyncio
 async def test_it_waits_for_every_open_card(call):  # noqa: F811
     await _asked(call)
     await call.opens(_card("a", "Edit the file."), _card("b", "Run the tests."), DONE)
@@ -86,7 +97,7 @@ async def test_a_decision_that_fails_leaves_the_card_open(call):  # noqa: F811
     call.line.decide = decide
     await call.opens(_card("a", "Edit the file."), DONE)
     await call.bridge.tap({"id": "a", "allow": True})
-    assert call.said[-1] == "no allow option" and "a" in call.bridge._approvals
+    assert call.said[-1] == "no allow option" and "a" in call.bridge._cards
 
 
 def _edit(title: str, path: str) -> Approval:
@@ -100,3 +111,24 @@ def _edit(title: str, path: str) -> Approval:
 )
 def test_the_card_on_screen_names_the_file(title, path, shown):
     assert _edit(title, path).reason == shown
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_comes_back_speaks_the_answer_the_dropped_one_was_waiting_for(call):  # noqa: F811
+    call.bridge._resumed = True
+    await call.opens(Phase("working"), DONE)
+    assert call.said[-1] == DONE.text
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_comes_back_repeats_what_the_dropped_one_said_to_nobody(call):  # noqa: F811
+    await _asked(call)
+    await call.opens(DONE)
+    assert call.bridge.unheard(time.time() + 60) == [] and call.bridge.unheard(time.time() - 5) == [DONE.text]
+    again = _Call()
+    again.bridge = LineBridge(again.line, resumed=[DONE.text])
+    again.bridge.push_frame = again._push
+    again.bridge.start()
+    await asyncio.sleep(0.6)
+    assert again.said == ["I'm back.", DONE.text]
+    await again.bridge.cleanup()

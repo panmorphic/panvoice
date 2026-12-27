@@ -49,7 +49,7 @@ async def _take(aiter, count: int) -> list:
 
 
 @pytest.mark.asyncio
-async def test_role_downgrade_capabilities_and_v1_fallback(monkeypatch):
+async def test_a_lower_role_and_a_pancode_too_old_for_v2(monkeypatch):
     pair_line = AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE)
     try:
         manifest = await pair_line.open()
@@ -64,16 +64,11 @@ async def test_role_downgrade_capabilities_and_v1_fallback(monkeypatch):
     finally:
         await pair_line.close()
 
-    # Older remote install rejects --protocol and falls back once to v1.
-    monkeypatch.setenv("FAKE_PANCODE_V1_ONLY", "1")
-    v1_line = AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE)
-    try:
-        manifest = await v1_line.open()
-        assert v1_line.role == "approver" and manifest == Manifest(commands=frozenset({"decide"}))
-        with pytest.raises(LineError, match="cannot brief"):
-            await v1_line.brief()
-    finally:
-        await v1_line.close()
+    monkeypatch.setenv("FAKE_PANCODE_PROTOCOL", "1")
+    old = AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE)
+    with pytest.raises(LineError, match="older than 0.9.11"):
+        await old.open()
+    await old.close()
 
 
 @pytest.mark.asyncio
@@ -92,7 +87,7 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
         events = line.events()
         startup = await _take(events, 4)
         assert isinstance(startup[2], ApprovalOpened) and not voice_approvable(startup[2].approval)
-        assert isinstance(startup[3], QuestionOpened) and startup[3].request_id == "q1"
+        assert isinstance(startup[3], QuestionOpened) and startup[3].request_id == "s1:q1"
         assert startup[3].questions[0].options == (Option("main", "Default branch"), Option("dev", "Integration branch"))
 
         assert await line.brief() == "I'm running tests."
@@ -102,8 +97,8 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
         assert await line.interrupt() == "cancelled"
         assert await line.decide("r1", False) == "answered"
         assert await anext(events) == ApprovalClosed(request_id="r1", status="denied")
-        assert await line.reply("q1", (Answer(options=("main",)),)) == "answered"
-        assert await anext(events) == QuestionClosed("q1", "answered")
+        assert await line.reply("s1:q1", (Answer(options=("main",)),)) == "answered"
+        assert await anext(events) == QuestionClosed("s1:q1", "answered")
 
         assert await line.say("downgrade") == "turn"
         assert await anext(events) == ManifestChanged(Manifest(commands=frozenset({"brief"})))
@@ -116,8 +111,8 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
 
 async def _call(line: AttachLine, *turns: str | Frame | dict, pages: tuple[tuple[str, str], ...] = (), heard: list | None = None, screens: list | None = None) -> list[str]:
     """Speak turns (a dict is a call-screen tap) into a running bridge after the call's opening; returns everything it spoke."""
-    manifest = await line.open()
-    bridge = LineBridge(line, manifest, pages, (heard if heard is not None else []).append)
+    await line.open()
+    bridge = LineBridge(line, pages, (heard if heard is not None else []).append)
     loop = asyncio.get_running_loop()
     loop.call_later(0.2, bridge.start)
     frames: list[Frame] = [SleepFrame(0.6)]
@@ -142,23 +137,24 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         monkeypatch.setenv(key, value)
     spoken = await _call(
         AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE),
-        "Stop.", "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "yes go ahead", "hold", InterruptionFrame(), "never mind",
+        "Stop.", "Yes.", {"type": "tap", "id": "r1", "allow": False}, "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(), "never mind",
     )
     assert spoken == [
-        # The open cards, once each; the replayed response and a delta for an unknown talk stay silent.
-        "Approval needed for bash, git destructive. Discards local changes. Please tap Approve or Deny on your screen.",
-        "Which branch should I target? Options: main, dev.",
+        # The first open card; the replayed response and a delta for an unknown talk stay silent.
+        "The coder needs approval for bash, git destructive. Discards local changes. Please tap Approve or Deny on your screen.",
         # A stop word interrupts the running turn.
         "Stopped.",
         # A yes never decides a card that needs a tap.
         "That one needs a tap on your screen. Please tap Approve or Deny.",
+        # The question waited for the card before it.
+        "Denied: discards local changes.",
+        "Which branch should I target? Options: main, dev.",
         "Sent.",
         "All quiet.", "Tests pass.",
-        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        # A card that opens while the agent answers waits for that answer, so it is the last thing heard.
         "All quiet.", "Tests pass.",
-        # The agent spoke after the card, so the first yes may be an answer to that; the card is read again.
-        "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
-        "Approved: the dispatch request.",
+        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        "Approved: run the tests.",
         # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
         "Let me check.",
         "The steered turn is done.",
@@ -192,11 +188,11 @@ async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
         "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
         # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
         "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
-        "Approved: the dispatch request.",
+        "Approved: run the tests.",
         # A tap on the call screen decides the card that needs one.
         "Denied: discards local changes.",
     ]
-    r1 = {"id": "r1", "kind": "approval", "title": "bash · git destructive", "text": "git reset --hard", "voice": False, "tap": True}
+    r1 = {"id": "r1", "kind": "approval", "title": "bash · git destructive", "text": "git reset --hard", "target": "git reset --hard HEAD~1", "by": "coder", "voice": False, "tap": True}
     assert r1 in [sc["card"] for sc in screens] and screens[0]["hints"] == "Ask or tell me anything · Yes or no to approve · Stop · Help"
     assert {sc["state"] for sc in screens} == {"listening", "thinking"} and screens[-1]["card"] is None
 
@@ -239,11 +235,13 @@ async def test_router_talk_slow_ack_and_dedup():
 
     class _SlowLine:
         target = Target("s1")
+        manifest = Manifest(frozenset({"talk", "say"}))
+
         async def talk(self, text: str, channel: str) -> Talk:
             held.append(Talk("t1", lambda: asyncio.sleep(0)))
             return held[-1]
 
-    bridge, spoken, acked = LineBridge(_SlowLine(), Manifest(frozenset({"talk", "say"}))), [], asyncio.Event()
+    bridge, spoken, acked = LineBridge(_SlowLine()), [], asyncio.Event()
     async def _capture(frame, direction=FrameDirection.DOWNSTREAM):
         if isinstance(frame, TTSSpeakFrame):
             spoken.append(frame.text)
