@@ -80,7 +80,7 @@ def main() -> int:
     args = sys.argv[1:]
     if args[:2] == ["session", "list"]:
         refuse_file = os.environ.get("FAKE_PANCODE_REFUSE_FILE")
-        sessions = [{"id": "s1", "state": "live", "attachAvailable": not Path(refuse_file).exists()}] if refuse_file else []
+        sessions = [{"id": "s1", "state": "live", "cwd": "/home/me/shop", "attachAvailable": not Path(refuse_file).exists()}] if refuse_file else []
         print(json.dumps({"sessions": sessions}), flush=True)
         return 0
 

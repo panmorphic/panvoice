@@ -839,6 +839,7 @@ class AcpLine:
     def __init__(self, session: _AcpSession) -> None:
         assert session.target is not None
         self.target: Target = session.target
+        self.cwd = session.cwd
         self._session = session
         self._queue: asyncio.Queue[LineEvent] | None = None
         self._closed = False

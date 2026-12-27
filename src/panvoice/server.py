@@ -263,6 +263,7 @@ class WatchHub:
         self._questions: dict[str, tuple[str | None, str]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
         self._app_opened = asyncio.Event()
+        self._projects: dict[tuple[str | None, str], str] = {}  # the folder name of each session seen
         self._watch_locks: defaultdict[tuple[str | None, str], asyncio.Lock] = defaultdict(asyncio.Lock)  # one per session: opening a line can take long
         self._rewatching: set[tuple[str | None, str]] = set()
         self._rewatch_task: asyncio.Task[None] | None = None
@@ -304,7 +305,7 @@ class WatchHub:
                 "urgency": page.urgency, "expires_at": page.expires_at, "heard": False,
             }
             # A live call to the session speaks the page itself, so the phone does not buzz mid-call.
-            if entry.key not in self._call_lines and not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
+            if entry.key not in self._call_lines and not await self._push.notify({**record, "kind": "page", "project": self._projects.get(entry.key, ""), "quiet": page.urgency == "low"}):
                 return  # no push service took it, so it stays unacked and PanCode replays it to the next attach
             self._pages[page.page_id] = record
             self._save_pages()
@@ -336,6 +337,8 @@ class WatchHub:
         host, session = key
         entry = _WatchedEntry(key=key, line=line)
         self._entries[key] = entry
+        if isinstance(line, acp.AcpLine):
+            self._projects[key] = Path(line.cwd).name
         self._close_reasons.pop(key, None)
         entry.task = asyncio.create_task(self._pump(entry))
         self._broadcast(
@@ -384,6 +387,14 @@ class WatchHub:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._app_opened.wait(), self._rewatch_interval * (1 if self._subscribers else 12))
 
+    async def list_sessions(self, hosts: list[str | None]) -> list[list[dict[str, Any]] | BaseException]:
+        """The PanCode sessions of each host. Their project names are kept, so an alert can say which one asks."""
+        results = await asyncio.gather(*(list_sessions(host, pancode=_pancode_bin()) for host in hosts), return_exceptions=True)
+        for host, result in zip(hosts, results, strict=True):
+            if not isinstance(result, BaseException):
+                self._projects |= {(_normalize_host(host), str(s["id"])): Path(s.get("cwd") or "").name for s in result}
+        return results
+
     async def rewatch_once(self) -> None:
         candidates = [k for k in list(self._watched) if k not in self._entries and k not in self._rewatching and (k not in self._resuming or acp.has_session(k[1]))]
         if not candidates:
@@ -398,10 +409,8 @@ class WatchHub:
                 by_host.setdefault(host, []).append(key)
 
         if by_host:
-            pancode = _pancode_bin()
             hosts = list(by_host)
-            results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
-            for host, result in zip(hosts, results, strict=True):
+            for host, result in zip(hosts, await self.list_sessions(hosts), strict=True):
                 if isinstance(result, Exception):
                     continue
                 callable_ids = {
@@ -484,6 +493,7 @@ class WatchHub:
                         task.add_done_callback(self._page_tasks.discard)
                     continue
                 payload = _serialize_event(session, host, event)
+                about = {"session": session, "host": host, "project": self._projects.get(entry.key, "")}
                 if isinstance(event, ManifestChanged):
                     payload["notice"] = self.notice(entry)
                 if isinstance(event, ApprovalOpened):
@@ -492,7 +502,7 @@ class WatchHub:
                     self._approvals[a.request_id] = entry.key
                     self._push.send_background(
                         {
-                            "kind": "approval", "session": session, "host": host,
+                            "kind": "approval", **about,
                             "request_id": a.request_id, "tool": a.tool, "action_class": a.action_class,
                             "reason": a.reason, "target": a.target, "terminal_only": a.terminal_only, "voice_approvable": voice_approvable(a),
                         }
@@ -507,7 +517,7 @@ class WatchHub:
                     first_q = event.questions[0].question if event.questions else "Question waiting."
                     self._push.send_background(
                         {
-                            "kind": "question", "session": session, "host": host,
+                            "kind": "question", **about,
                             "request_id": event.request_id, "question": first_q, "count": len(event.questions),
                         }
                     )
@@ -518,7 +528,7 @@ class WatchHub:
                 elif isinstance(event, RunEvent) and event.kind in ("run.completed", "run.failed"):
                     self._push.send_background(
                         {
-                            "kind": event.kind, "session": session, "host": host, "quiet": True,
+                            "kind": event.kind, **about, "quiet": True,
                             "summary": event.summary(), "run_id": str(event.payload.get("runId") or ""),
                             "agent_id": str(event.payload.get("agentId") or ""),
                         }
@@ -825,8 +835,7 @@ def create_app() -> FastAPI:
     @app.get("/api/sessions")
     async def sessions() -> dict[str, list[dict[str, Any]]]:
         hosts: list[str | None] = [None, *_parse_csv_env("PANVOICE_HOSTS")]
-        pancode = _pancode_bin()
-        results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
+        results = await hub.list_sessions(hosts)
         watched_map = hub.watched_info()
         seen_keys: set[tuple[str | None, str]] = set()
         live: list[dict[str, Any]] = []

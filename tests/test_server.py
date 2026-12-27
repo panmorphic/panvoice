@@ -61,6 +61,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             sub = await client.post("/api/push/subscribe", json={"subscription": {"endpoint": "https://push.example/sub1", "keys": {"p256dh": "k", "auth": "a"}}})
             assert sub.status_code == 200 and sub.json() == {"ok": True}
 
+            assert (await client.get("/api/sessions")).status_code == 200
             body = (await client.post("/api/watch", json={"session": "s1"})).json()
             assert body == {"session": "s1", "host": None, "notice": ""}
 
@@ -75,6 +76,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
 
             assert [p["kind"] for p in pushed] == ["approval", "question", "run.completed", "run.failed"]
             assert pushed[2]["quiet"] is True and pushed[3]["quiet"] is True
+            assert {p["project"] for p in pushed} == {"shop"}
 
             received, typed = [], None
             async with client.stream("GET", "/api/events") as stream:

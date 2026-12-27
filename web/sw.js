@@ -105,7 +105,7 @@ self.addEventListener("push", (event) => {
   }
 
   event.waitUntil(
-    self.registration.showNotification(title, {
+    self.registration.showNotification(raw.project ? `${title} · ${raw.project}` : title, {
       body,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
