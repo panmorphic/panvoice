@@ -25,7 +25,7 @@ export class CallController {
     this._state = "idle";
     this._muted = false;
     this._startedAt = null;
-    this._target = { session: null, host: null, label: "No callable session" };
+    this._target = { session: null, host: null };
     this._wakeLocked = false;
     this._notice = "";
     this._noticeKind = "info";
@@ -100,11 +100,7 @@ export class CallController {
   }
 
   setTarget(target) {
-    this._target = {
-      session: target?.session || null,
-      host: target?.host || null,
-      label: target?.label || (target?.session ? `Session ${target.session}` : "No callable session"),
-    };
+    this._target = target;
     this._emit();
   }
 
@@ -122,15 +118,8 @@ export class CallController {
   }
 
   // Must run synchronously inside a user tap handler for iOS Safari AudioContext + getUserMedia.
-  start(target = null) {
+  start() {
     if (this.isActive()) return;
-    if (target) this.setTarget(target);
-    if (!this._target.session) {
-      return this._failNotice(
-        "Select a callable session first. Type /attach pair in its terminal and watch it in Inbox.",
-        "warn"
-      );
-    }
     if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
       return this._failNotice("Microphone or WebRTC is unavailable in this browser context (HTTPS required).", "error");
     }

@@ -137,7 +137,7 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         monkeypatch.setenv(key, value)
     spoken = await _call(
         AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE),
-        "Stop.", "Yes.", {"type": "tap", "id": "r1", "allow": False}, "Let's go with dev.", "how is it going", "card", "yes go ahead", "yes go ahead", "hold", InterruptionFrame(), "never mind",
+        "Stop.", "Yes.", {"type": "tap", "id": "r1", "allow": False}, "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(), "never mind",
     )
     assert spoken == [
         # The first open card; the replayed response and a delta for an unknown talk stay silent.
@@ -151,10 +151,9 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         "Which branch should I target? Options: main, dev.",
         "Sent.",
         "All quiet.", "Tests pass.",
-        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        # A card that opens while the agent answers waits for that answer, so it is the last thing heard.
         "All quiet.", "Tests pass.",
-        # The agent spoke after the card, so the first yes may be an answer to that; the card is read again.
-        "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
         "Approved: the dispatch request.",
         # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
         "Let me check.",

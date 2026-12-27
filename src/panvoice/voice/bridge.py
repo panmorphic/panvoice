@@ -163,6 +163,11 @@ def _speakable(text: str) -> bool:
     return len(text) > 1 and not (_SHELL_RE.search(text) or _CODEISH_RE.search(text))
 
 
+def _repeats(consequence: str, reason: str) -> bool:
+    """Whether a consequence names nothing beyond its verb that the reason did not."""
+    return {w for w in _norm(consequence).split()[1:] if len(w) > 2} <= set(_norm(reason).split())
+
+
 def format_verdict_speech(approval: Approval, allow: bool) -> str:
     """Say what was decided, so a yes that reached the wrong card is heard at once."""
     about = next((s for s in approval.consequence if _speakable(s)), "").strip().rstrip(".")
@@ -173,7 +178,7 @@ def format_approval_speech(approval: Approval, can_decide: bool = True) -> str:
     """The card for the ear; one this call cannot decide says who can."""
     # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
     reason = approval.reason.strip().rstrip(".")
-    lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
+    lines = (f"{reason[:1].upper()}{reason[1:]}.", *(c for c in approval.consequence if not _repeats(c, reason)))
     spoken = [s if s[-1] in ".?!" else f"{s}." for s in lines if s[:-1] != approval.tool and _speakable(s)]
     ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
     if not can_decide:
@@ -343,8 +348,8 @@ class LineBridge(FrameProcessor):
         await self._release()
 
     async def _release(self) -> None:
-        """Say what waited, up to the next card that takes the floor."""
-        while not (self._user_speaking or self._deciding or self._floor):
+        """Say what waited, up to the next card that takes the floor. The caller's own answer comes first."""
+        while not (self._user_speaking or self._routing or self._deciding or self._floor):
             # An agent PanVoice starts can speak and ask in one step: "I added it", before anyone allowed it.
             early = bool(self._cards) and self._line.target.agent != "pancode"
             if (item := next((w for w in self._held if not (w.answer and early)), None)) is None:
@@ -360,8 +365,7 @@ class LineBridge(FrameProcessor):
     async def _release_unless_answered(self) -> None:
         # The finished turn follows this frame at once; its answer is spoken before anything that arrived meanwhile.
         await asyncio.sleep(_TURN_FOLLOWS)
-        if not self._routing:
-            await self._release()
+        await self._release()
 
     def _close_card(self, card_id: str, allowed: bool = True) -> None:
         """Forget a card that is settled, and after a no what the agent said as if it had been allowed."""
@@ -526,7 +530,6 @@ class LineBridge(FrameProcessor):
                 if "talk" not in cmds:
                     return await self._speak("Please answer the open question on your screen.")
             self._floor = ""
-            await self._release()
             if "talk" in cmds:
                 self._talk = talk = await self._line.talk(text, "voice")
                 self._spawn(self._settle(talk))

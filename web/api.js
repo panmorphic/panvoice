@@ -101,8 +101,6 @@ export function normalizeEvent(raw) {
     ev.voice_approvable = Boolean(ev.voice_approvable);
   } else if (ev.type === "question") {
     ev.questions = Array.isArray(ev.questions) ? ev.questions : [];
-  } else if (ev.type === "watched" || ev.type === "manifest") {
-    ev.commands = Array.isArray(ev.commands) ? ev.commands : [];
   } else if (ev.type === "closed") {
     ev.reason = ev.reason || "line closed";
   }

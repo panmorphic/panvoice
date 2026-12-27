@@ -84,6 +84,8 @@ _CODE_SPEECH = (
     (re.compile(r"(?<=[a-z])(?=[A-Z][a-z])"), " "),
     (re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])([0-9a-f]{4})[0-9a-f]{3,36}\b"), lambda m: " ".join(m[1])),
     (re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b"), r"\1 point \2 point \3"),
+    (re.compile(r"(?<=[a-z]):(?:443|80)\b"), ""),
+    (re.compile(r"(?<=\w):(\d{4,5})\b"), r" port \1"),
     (re.compile(r"#(\d+)"), r"number \1"),
     (re.compile(r"(\d)\s?ms\b"), r"\1 milliseconds"),
 )

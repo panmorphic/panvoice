@@ -187,7 +187,7 @@ class IdentityMiddleware:
         await self.app(scope, receive, send)
 
 
-def _serialize_event(session: str, host: str | None, event: LineEvent, role: str | None = None) -> dict[str, Any]:
+def _serialize_event(session: str, host: str | None, event: LineEvent) -> dict[str, Any]:
     base: dict[str, Any] = {"session": session, "host": host}
     match event:
         case Said(text=text, kind=kind):
@@ -219,8 +219,8 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
             return {"type": "question_closed", **base, "request_id": request_id, "status": status}
         case RunEvent(kind=kind, payload=payload):
             return {"type": "run_event", **base, "kind": kind, "payload": dict(payload), "summary": event.summary()}
-        case ManifestChanged(manifest=manifest):
-            return {"type": "manifest", **base, "role": role, "commands": sorted(manifest.commands), "notice": manifest.notice}
+        case ManifestChanged():
+            return {"type": "manifest", **base}
         case Closed(reason=reason):
             return {"type": "closed", **base, "reason": reason}
 
@@ -262,6 +262,7 @@ class WatchHub:
         self._approvals: dict[str, tuple[str | None, str]] = {}
         self._questions: dict[str, tuple[str | None, str]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
+        self._app_opened = asyncio.Event()
         self._watch_locks: defaultdict[tuple[str | None, str], asyncio.Lock] = defaultdict(asyncio.Lock)  # one per session: opening a line can take long
         self._rewatching: set[tuple[str | None, str]] = set()
         self._rewatch_task: asyncio.Task[None] | None = None
@@ -340,10 +341,14 @@ class WatchHub:
         self._broadcast(
             {
                 "type": "watched", "session": session, "host": host,
-                "role": entry.line.role, "commands": sorted(entry.line.manifest.commands), "notice": entry.line.manifest.notice, "watched_at": watched_at,
+                "notice": self.notice(entry), "watched_at": watched_at,
             }
         )
         return entry
+
+    def notice(self, entry: _WatchedEntry) -> str:
+        """Why the phone can only ask, or "". A call in progress answers for its session, since it may have control."""
+        return (self._call_lines.get(entry.key) or entry.line).manifest.notice
 
     def watched_info(self) -> dict[tuple[str | None, str], dict[str, Any]]:
         result: dict[tuple[str | None, str], dict[str, Any]] = {}
@@ -351,7 +356,7 @@ class WatchHub:
             entry = self._entries.get(key)
             result[key] = {
                 "callable": entry is not None,
-                "notice": entry.line.manifest.notice if entry is not None else "",
+                "notice": self.notice(entry) if entry is not None else "",
                 "watched_at": watched_at,
                 "close_reason": None if entry is not None else self._close_reasons.get(key),
             }
@@ -374,7 +379,10 @@ class WatchHub:
     async def _rewatch_loop(self) -> None:
         while not self._closing:
             await self.rewatch_once()
-            await asyncio.sleep(self._rewatch_interval)
+            # Asking PanCode costs about half a second of CPU, so ask rarely while no phone has the app open.
+            self._app_opened.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._app_opened.wait(), self._rewatch_interval * (1 if self._subscribers else 12))
 
     async def rewatch_once(self) -> None:
         candidates = [k for k in list(self._watched) if k not in self._entries and k not in self._rewatching and (k not in self._resuming or acp.has_session(k[1]))]
@@ -475,7 +483,9 @@ class WatchHub:
                         self._page_tasks.add(task)
                         task.add_done_callback(self._page_tasks.discard)
                     continue
-                payload = _serialize_event(session, host, event, role=entry.line.role)
+                payload = _serialize_event(session, host, event)
+                if isinstance(event, ManifestChanged):
+                    payload["notice"] = self.notice(entry)
                 if isinstance(event, ApprovalOpened):
                     a = event.approval
                     entry.open_approvals[a.request_id] = payload
@@ -542,6 +552,7 @@ class WatchHub:
     def subscribe(self) -> asyncio.Queue[dict[str, Any] | None]:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
         self._subscribers.add(queue)
+        self._app_opened.set()
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
@@ -873,8 +884,7 @@ def create_app() -> FastAPI:
         except OSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {
-            "session": entry.key[1], "host": entry.key[0],
-            "role": entry.line.role, "commands": sorted(entry.line.manifest.commands), "notice": entry.line.manifest.notice,
+            "session": entry.key[1], "host": entry.key[0], "notice": hub.notice(entry),
         }
 
     @app.delete("/api/watch")
