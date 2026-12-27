@@ -45,7 +45,6 @@ from panvoice.line import (
     Closed,
     Line,
     LineError,
-    Manifest,
     ManifestChanged,
     Page,
     Phase,

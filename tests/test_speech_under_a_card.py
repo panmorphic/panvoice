@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from panvoice import acp
-from panvoice.line import Approval, ApprovalClosed, ApprovalOpened, LineError, Manifest, Phase, Said
+from panvoice.line import Approval, ApprovalClosed, LineError, Manifest, Phase, Said
 from test_approvals import _Call, _card, call  # noqa: F401
 
 DONE = Said("I added the function.", "response")

@@ -183,7 +183,8 @@ screen with Silent mode on and off, and the microphone going off when you lock t
 
 - One operator. `PANVOICE_ALLOW` lists the Tailscale logins that may use the
   daemon, and each of them can approve anything you can. Everyone else gets a 403,
-  as does any other web page, and nothing is served outside the tailnet.
+  as does any other web page, and nothing is served outside the tailnet. A program
+  that already runs as you on this machine is not kept out.
 - English speech only.
 - A call reads prose aloud and keeps code, paths, and diffs on the screen.
 

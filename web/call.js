@@ -110,17 +110,13 @@ export class CallController {
     this._emit();
   }
 
-  _failNotice(notice, noticeKind) {
-    this._notice = notice;
-    this._noticeKind = noticeKind;
-    this._emit();
-  }
-
   // Must run synchronously inside a user tap handler for iOS Safari AudioContext + getUserMedia.
   start() {
     if (this.isActive()) return;
     if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
-      return this._failNotice("Microphone or WebRTC is unavailable in this browser context (HTTPS required).", "error");
+      this._notice = "Microphone or WebRTC is unavailable in this browser context (HTTPS required).";
+      this._noticeKind = "error";
+      return this._emit();
     }
 
     const token = ++this._token;
@@ -184,7 +180,6 @@ export class CallController {
 
   // The connection is gone but the call is not: call again until the network is back.
   async _redial(token) {
-    if (this._redialing) return;
     this._badCalls = Date.now() - this._connectedAt < STEADY_MS ? this._badCalls + 1 : 0;
     this._redialing = true;
     let problem = "Call disconnected.";
