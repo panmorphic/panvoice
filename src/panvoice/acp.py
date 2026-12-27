@@ -486,6 +486,8 @@ class _AcpSession:
         if self._closed:
             queue.put_nowait(Closed("session ended"))
             return queue
+        if self.phase != "idle":
+            queue.put_nowait(Phase(self.phase))  # a call that joins a running turn can stop it
         for perm in self._pending_perms.values():
             queue.put_nowait(ApprovalOpened(perm.approval))
         self._subscribers.add(queue)

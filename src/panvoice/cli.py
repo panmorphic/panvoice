@@ -50,7 +50,7 @@ async def _sessions(hosts: list[str | None]) -> int:
             print(f"{host or 'local'}: {result}", file=sys.stderr)
             continue
         for s in result:
-            print(f"{s['id']}  {s['host']:<10} {s['surface']:<5} {s['model'] or '-':<18} {s['cwd']}")
+            print(f"{s['id']}  {s['host']:<10} {s['surface']:<5} {s.get('model') or '-':<18} {s['cwd']}")
     return 0
 
 

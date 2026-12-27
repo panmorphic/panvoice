@@ -2,10 +2,9 @@ import { deleteOffer, patchOffer, postOffer } from "./api.js";
 
 const PING_INTERVAL_MS = 1000;
 const ICE_BATCH_MS = 40;
-// Changing networks takes a phone off the tailnet for seconds, and the call picks up again by itself.
-// The daemon gives a silent phone about 30 seconds.
-const DISCONNECT_GRACE_MS = 25000;
-// After that the phone calls again by itself, with the microphone still open, for as long as this.
+// A phone that changes networks is off the tailnet for seconds. A short gap heals by itself; after this much, on top of
+// the browser's own few seconds, the phone calls again with the microphone still open, for as long as REDIAL_FOR_MS.
+const DISCONNECT_GRACE_MS = 4000;
 const REDIAL_FOR_MS = 120000;
 const REDIAL_EVERY_MS = 2000;
 const DIAL_TIMEOUT_MS = 20000;

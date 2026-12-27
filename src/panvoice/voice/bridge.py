@@ -595,6 +595,8 @@ class LineBridge(FrameProcessor):
             async for event in self._line.events():
                 match event:
                     case Phase(phase=phase):
+                        if self._resumed and not self._phase and phase not in _DONE:
+                            self._owe_answer()  # the call that dropped can no longer speak it
                         self._phase = phase
                         if phase in _DONE and self._owed and (self._answered or self._screen):
                             self._owed = False

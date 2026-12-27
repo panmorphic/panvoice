@@ -100,3 +100,10 @@ def _edit(title: str, path: str) -> Approval:
 )
 def test_the_card_on_screen_names_the_file(title, path, shown):
     assert _edit(title, path).reason == shown
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_comes_back_speaks_the_answer_the_dropped_one_was_waiting_for(call):  # noqa: F811
+    call.bridge._resumed = True
+    await call.opens(Phase("working"), DONE)
+    assert call.said[-1] == DONE.text
