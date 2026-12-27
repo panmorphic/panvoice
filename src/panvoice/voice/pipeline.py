@@ -1,10 +1,11 @@
-"""Pipecat 1.18 voice pipeline runner for a single SmallWebRTC call."""
+"""Pipecat voice pipeline runner for a single SmallWebRTC call."""
 
 import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 import gc
 import ipaddress
+import time
 
 from aioice import ice as aioice_ice
 from aiortc import rtcrtpreceiver
@@ -80,14 +81,17 @@ async def run_call(
     line: Line,
     pages: Sequence[tuple[str, str]],
     on_heard: Callable[[str], None],
+    missed: list[str],
     resumed: bool = False,
 ) -> None:
     """Run one voice call on an opened line over SmallWebRTC until the peer disconnects; the caller closes the line.
 
     Pages are spoken first, and on_heard gets each page id once its speech played out. A resumed call is one the phone
-    dialled again after its connection dropped.
+    dialled again after its connection dropped: it starts with what the session's last call left in missed, and a call that
+    drops leaves there what the phone did not hear.
     """
-    bridge = LineBridge(line, pages, on_heard, resumed)
+    bridge = LineBridge(line, pages, on_heard, tuple(missed) if resumed else None)
+    missed.clear()
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(
@@ -135,7 +139,7 @@ async def run_call(
         enable_rtvi=False,  # the phone speaks this call's own small protocol, not RTVI
     )
 
-    connected = asyncio.Event()
+    connected, hung_up = asyncio.Event(), asyncio.Event()
 
     @transport.event_handler("on_client_connected")
     async def _on_client_connected(_transport, _client) -> None:
@@ -148,6 +152,7 @@ async def run_call(
         match message:
             case {"type": "hangup"}:
                 logger.info("Voice peer hung up (pc_id={})", connection.pc_id)
+                hung_up.set()
                 await worker.cancel()
             case {"type": "tap"}:
                 await bridge.tap(message)
@@ -185,6 +190,8 @@ async def run_call(
     try:
         await runner.run()
     finally:
+        if not hung_up.is_set():
+            missed[:] = bridge.unheard(connection._last_received_time or time.time())  # the phone pings every second
         watchdog.cancel()
         with suppress(asyncio.CancelledError):
             await watchdog

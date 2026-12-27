@@ -154,7 +154,7 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         # A card that opens while the agent answers waits for that answer, so it is the last thing heard.
         "All quiet.", "Tests pass.",
         "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
-        "Approved: the dispatch request.",
+        "Approved: run the tests.",
         # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
         "Let me check.",
         "The steered turn is done.",
@@ -188,7 +188,7 @@ async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
         "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
         # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
         "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
-        "Approved: the dispatch request.",
+        "Approved: run the tests.",
         # A tap on the call screen decides the card that needs one.
         "Denied: discards local changes.",
     ]

@@ -65,7 +65,8 @@ AGENTS: tuple[AgentSpec, ...] = (
         command=("codex-acp",),
         env_override="PANVOICE_ACP_CODEX",
         install_hint="npm install -g @agentclientprotocol/codex-acp",
-        required_mode="read-only",
+        required_mode="read-only",  # the adapter's name for its strictest mode, which still lets Codex edit the project
+        guidance="Edits files in the project without asking. It asks before it leaves the project or uses the internet.",
         env={"CODEX_CONFIG": json.dumps({"developer_instructions": SPEAK_INSTRUCTION})},  # codex-acp merges it into every session's config
     ),
     AgentSpec(

@@ -65,8 +65,8 @@ On a call you talk with Panos, who can answer about the session while it works. 
 
 - **One question at a time.** While a card waits for your answer, nothing else is spoken. What Panos was already telling
   you comes first, the card after it, and the next card after your answer.
-- **A dropped connection comes back.** The phone calls again by itself for two minutes, says "I'm back." and still
-  speaks the answer of work that is running. The call goes on when you lock the
+- **A dropped connection comes back.** The phone calls again by itself for two minutes, says "I'm back.", repeats what
+  you missed and still speaks the answer of work that is running. The call goes on when you lock the
   phone or switch apps; the microphone stays open until you hang up. An iPhone may silence it.
 - **One call per session.** A new call takes over from the old one.
 - **Start one from the phone.** Pick PanCode and a project in the Inbox and call at once, with nothing to hand over.
@@ -91,6 +91,10 @@ one from a version manager such as nvm; `panvoice status` lists `node` as missin
 
 - PanVoice starts each agent in a mode that asks: `default` for Claude Code and Antigravity, `read-only` for Codex,
   `agent` for Copilot. A session that refuses the mode does not start.
+  What your own settings for the agent already allow, such as `Bash(curl:*)` in Claude Code or a `prefix_rule`
+  in Codex, still runs without asking.
+- Codex edits files in the project and runs commands there in its own sandbox without asking, even in its strictest mode.
+  It asks before it touches anything outside the project or the internet.
 - What you say during a turn is sent when the turn ends, and "stop" drops it. These agents cannot be asked something on
   the side, and their questions arrive as ordinary speech.
 - A session that was live when PanVoice stopped is resumed when it starts again. A request that was still running is lost.

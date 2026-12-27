@@ -263,6 +263,7 @@ class WatchHub:
         self._questions: dict[str, tuple[str | None, str]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
         self._rewatch_now = asyncio.Event()
+        self.missed: defaultdict[tuple[str | None, str], list[str]] = defaultdict(list)  # what a dropped call said to nobody
         self._projects: dict[tuple[str | None, str], str] = {}  # the folder name of each session seen
         self._watch_locks: defaultdict[tuple[str | None, str], asyncio.Lock] = defaultdict(asyncio.Lock)  # one per session: opening a line can take long
         self._rewatching: set[tuple[str | None, str]] = set()
@@ -790,7 +791,7 @@ def create_app() -> FastAPI:
                         for pc_id in earlier:
                             await end_call(pc_id, "The call moved to another phone.")
                         # A page this session sent is the call's first line, as a tap on its push expects.
-                        await run_call(connection, line, hub.unheard_pages(key[1], key[0]), hub.heard, body.resumed)
+                        await run_call(connection, line, hub.unheard_pages(key[1], key[0]), hub.heard, hub.missed[key], body.resumed)
                 except Exception:
                     logger.exception("Voice call failed for pc_id=%s", connection.pc_id)
                 finally:

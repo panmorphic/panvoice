@@ -73,6 +73,7 @@ _ORDINALS = ("first|one|1", "second|two|2", "third|three|3", "fourth|four|4")
 _FILLER_RE = re.compile(r"^(?:(?:let's|let us|i'll|i will|i|we)\s+)?(?:go with|pick|choose|select|take|use|the|option|number)\s+|\s+(?:please|one|option)$")
 _FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
 _MARKUP_RE = re.compile(r"[`*]+|^\s*(?:#+|>|[-+*]|\d+\.)\s+")
+_FILE_RE = re.compile(r"[A-Za-z]+ [\w-]+\.\w+\.?")
 _CODEISH_RE = re.compile(r"\S*[/\\]\S*|\S+\.(?:py|ts|tsx|js|jsx|json|md|toml|ya?ml|sh|rs|go|txt|html|css|ipynb)\b|(?<!\S)--?\w[\w-]*")
 _SHELL_RE = re.compile(r"[|;&<>$=`{}\[\]]")
 _SENTENCE_RE = re.compile(r".+?[.!?](?=\s|$)")
@@ -159,7 +160,8 @@ def spoken_gist(text: str) -> str:
 
 
 def _speakable(text: str) -> bool:
-    return len(text) > 1 and not (_SHELL_RE.search(text) or _CODEISH_RE.search(text))
+    # "Edit calc.py" is said, so that two edits do not sound alike; any other code or path stays on the screen.
+    return len(text) > 1 and (_FILE_RE.fullmatch(text) is not None or not (_SHELL_RE.search(text) or _CODEISH_RE.search(text)))
 
 
 def _repeats(consequence: str, reason: str) -> bool:
@@ -169,7 +171,7 @@ def _repeats(consequence: str, reason: str) -> bool:
 
 def format_verdict_speech(approval: Approval, allow: bool) -> str:
     """Say what was decided, so a yes that reached the wrong card is heard at once."""
-    about = next((s for s in approval.consequence if _speakable(s)), "").strip().rstrip(".")
+    about = next((s for s in (*approval.consequence, approval.reason) if s != approval.tool and _speakable(s)), "").strip().rstrip(".")
     return f"{'Approved' if allow else 'Denied'}: {f'{about[:1].lower()}{about[1:]}' if about else f'the {approval.tool} request'}."
 
 
@@ -234,10 +236,11 @@ class LineBridge(FrameProcessor):
         line: Line,
         pages: Sequence[tuple[str, str]] = (),
         on_heard: Callable[[str], None] = lambda _page_id: None,
-        resumed: bool = False,
+        resumed: Sequence[str] | None = None,
     ) -> None:
         super().__init__()
-        self._resumed = resumed  # the phone called again after its connection dropped
+        self._resumed = resumed is not None  # the phone called again after its connection dropped
+        self._told: list[tuple[float, str]] = []  # when this call said what
         self._opening = pages  # (pageId, text) the hub delivered and this call speaks before anything else
         self._pages = {page_id for page_id, _ in pages}
         self._on_heard = on_heard  # told each page id once its speech has played to the end
@@ -256,7 +259,8 @@ class LineBridge(FrameProcessor):
         self._user_speaking = False
         self._floor = ""  # the card this call has asked about and waits on
         self._given: dict[str, tuple[Answer, ...]] = {}  # answers so far to a card that asks several questions
-        self._held: list[_Waiting] = []
+        # A call that comes back first says what the dropped one said to nobody.
+        self._held: list[_Waiting] = [_Waiting(text) for text in (RESUMED, *resumed)] if resumed is not None else []
         self._deciding = ""  # the card this call is deciding now
         self._asking = ""  # the card that is the last thing this call said, or empty once anything else is said
         self._asked_at: float | None = None  # when that card finished playing
@@ -276,11 +280,12 @@ class LineBridge(FrameProcessor):
 
     async def _greet(self) -> None:
         await asyncio.sleep(_OPENING_WAIT)
-        if not self._spoken:
+        if not self._spoken and not self._resumed:
             holder = self._manifest.holder
             limited = f"{self._agent_name} here. {holder} has control, so I can answer you but not take work yet. What to do is on your screen."
-            await self._speak(RESUMED if self._resumed else limited if holder else greeting(self._agent_name))
+            await self._speak(limited if holder else greeting(self._agent_name))
         self._greeted = True
+        await self._release()
         await self._publish()
 
     async def cleanup(self) -> None:
@@ -306,6 +311,14 @@ class LineBridge(FrameProcessor):
             if card_id:
                 reading = self._utterance  # an earlier reading of the same card, still queued, must not count for this one
                 await self.push_frame(CardPlayedFrame(card_id, lambda played: self._card_played(played, reading)))
+
+    async def _tell(self, text: str) -> None:
+        self._told.append((time.time(), text))
+        await self._speak(text)
+
+    def unheard(self, since: float) -> list[str]:
+        """What this call said, at some 15 characters a second, after the phone was last there."""
+        return [text for at, text in self._told if text != RESUMED and at + len(text) / 15 > since]
 
     def _card_played(self, card_id: str, reading: int) -> None:
         if reading == self._utterance and card_id in self._begun:
@@ -359,7 +372,10 @@ class LineBridge(FrameProcessor):
             if item.answer:
                 self._answered = True
                 self._owed = self._phase not in _DONE
-            await self._speak(self._card_speech(item.card_id) if item.card_id else item.text, item.card_id)
+            if item.card_id:
+                await self._speak(self._card_speech(item.card_id), item.card_id)
+            else:
+                await self._tell(item.text)
 
     async def _release_unless_answered(self) -> None:
         # The finished turn follows this frame at once; its answer is spoken before anything that arrived meanwhile.
@@ -371,7 +387,8 @@ class LineBridge(FrameProcessor):
         self._cards.pop(card_id, None)
         self._floor = "" if self._floor == card_id else self._floor
         self._given.pop(card_id, None)
-        untrue = not allowed and self._line.target.agent != "pancode"
+        if untrue := not allowed and self._line.target.agent != "pancode":
+            self._screen = ""
         self._held = [w for w in self._held if w.card_id != card_id and not (untrue and w.answer)]
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -545,7 +562,7 @@ class LineBridge(FrameProcessor):
                 finally:
                     first.cancel()
                 while clause is not None:
-                    await self._speak(clause)
+                    await self._tell(clause)
                     clause = await anext(clauses, None)
             elif "say" in cmds:
                 # The ack is spoken while PanCode takes the say, which costs 100 to 500 ms on its own.
