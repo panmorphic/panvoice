@@ -615,7 +615,7 @@ class WatchHub:
     def _acting_line(self, entry: _WatchedEntry) -> Line:
         """The line that may act on the session: a call's while that call holds control, else the watched one."""
         call = self._call_lines.get(entry.key)
-        return call if isinstance(call, AttachLine) and entry.line.manifest.notice and not call.manifest.notice else entry.line
+        return call if isinstance(call, AttachLine) and not call.manifest.notice else entry.line
 
     async def say(self, session: str, text: str, host: str | None = None) -> str:
         if (entry := self._find_entry(session, host)) is None:
